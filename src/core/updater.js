@@ -64,15 +64,21 @@ async function downloadFile(url, dest, onProgress, timeoutMs = 120000, signal = 
     const out = fs.createWriteStream(dest);
     const reader = res.body.getReader();
     let got = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      arm();
-      got += value.length;
-      if (!out.write(Buffer.from(value))) await new Promise(r => out.once('drain', r));
-      if (onProgress) onProgress({ got, total });
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        arm();
+        got += value.length;
+        if (!out.write(Buffer.from(value))) await new Promise(r => out.once('drain', r));
+        if (onProgress) onProgress({ got, total });
+      }
+    } catch (e) {
+      try { out.destroy(); } catch (_) {}
+      throw new Error('Завантаження перервалося: отримано ' + Math.round(got / 1048576) + (total ? ' МБ з ' + Math.round(total / 1048576) : '') + ' МБ (' + String(e && e.message || e) + '). Спробуй ще раз або перевір з’єднання.');
     }
     await new Promise((resolve, reject) => { out.on('error', reject); out.end(() => resolve()); });
+    if (total && got < total) throw new Error('Завантаження неповне: отримано ' + Math.round(got / 1048576) + ' МБ з ' + Math.round(total / 1048576) + ' МБ. Спробуй ще раз або перевір з’єднання.');
     return dest;
   } finally {
     if (t) clearTimeout(t);
@@ -97,7 +103,7 @@ function extractZip(zipPath, destDir, onProgress) {
         zf.openReadStream(entry, (e2, stream) => {
           if (e2) return reject(e2);
           const out = fs.createWriteStream(outPath);
-          out.on('error', reject);
+          out.on('error', (e) => reject(new Error('Не вдалося записати файл ' + name + ': ' + ((e && e.code) || (e && e.message) || e))));
           stream.on('error', reject);
           stream.on('end', () => out.end());
           out.on('finish', () => { count++; if (onProgress) onProgress(count, total); zf.readEntry(); });
@@ -178,6 +184,19 @@ function verifyExtracted(dir, platform = process.platform) {
   return true;
 }
 
+function zipTotalSize(zipPath) {
+  return new Promise((resolve, reject) => {
+    yauzl.open(zipPath, { lazyEntries: true, autoClose: true }, (err, zf) => {
+      if (err) return reject(err);
+      let total = 0;
+      zf.on('entry', (e) => { total += Number(e.uncompressedSize) || 0; zf.readEntry(); });
+      zf.on('end', () => resolve(total));
+      zf.on('error', reject);
+      zf.readEntry();
+    });
+  });
+}
+
 async function downloadUpdate(asset, tmpRoot, onProgress, signal = null) {
   fs.mkdirSync(tmpRoot, { recursive: true });
   const zipPath = path.join(tmpRoot, 'update.zip');
@@ -188,21 +207,32 @@ async function downloadUpdate(asset, tmpRoot, onProgress, signal = null) {
     if (onProgress) onProgress({ percent: pct, ...extra });
   };
   await downloadFile(asset.url, zipPath, (p) => report(p.total ? p.got * 60 / p.total : 0, { got: p.got, total: p.total }), 120000, signal);
+  if (asset && asset.size) {
+    const actualSize = fs.statSync(zipPath).size;
+    if (actualSize !== Number(asset.size)) throw new Error('Завантаження неповне: файл ' + Math.round(actualSize / 1048576) + ' МБ замість ' + Math.round(Number(asset.size) / 1048576) + ' МБ. Спробуй ще раз.');
+  }
   if (asset && asset.digest && /^sha256:/i.test(String(asset.digest))) {
     const expected = String(asset.digest).slice(7).toLowerCase();
     const actual = await sha256File(zipPath);
     if (actual !== expected) throw new Error('Контрольна сума оновлення не збігається');
   }
   if (signal && signal.aborted) throw new Error('Завантаження оновлення скасовано');
+  const totalUncompressed = await zipTotalSize(zipPath);
+  try {
+    const sfs = fs.statfsSync(tmpRoot);
+    const free = sfs.bavail * sfs.bsize;
+    const needed = totalUncompressed + 50 * 1024 * 1024;
+    if (free < needed) throw new Error('Не вистачає місця на диску для оновлення: вільно ' + Math.round(free / 1048576) + ' МБ, потрібно приблизно ' + Math.round(needed / 1048576) + ' МБ. Звільни місце і спробуй ще раз.');
+  } catch (e) { if (/місця на диску/.test(String(e && e.message))) throw e; }
   const newDir = path.join(tmpRoot, 'new');
-  report(65, { files: 0 });
+  report(65, { files: 0, stage: 'extract' });
   await extractZip(zipPath, newDir, (n, total) => {
     const pct = 65 + 30 * (total ? Math.min(1, n / total) : 0);
-    report(pct, { files: n });
+    report(pct, { files: n, stage: 'extract' });
   });
   verifyExtracted(newDir, process.platform);
   report(95, {});
   return { zipPath, newDir };
 }
 
-module.exports = { parseVersion, isNewer, assetName, checkForUpdate, downloadFile, extractZip, downloadUpdate, launchApply, verifyExtracted, requiredRuntimeFiles, DEFAULT_REPO };
+module.exports = { parseVersion, isNewer, assetName, checkForUpdate, downloadFile, extractZip, downloadUpdate, launchApply, verifyExtracted, requiredRuntimeFiles, zipTotalSize, DEFAULT_REPO };

@@ -29,7 +29,7 @@ export interface SyncProgressEvent { login?: string; courseId: number; steps?: S
 export interface SyncResult { ok: boolean; cancelled?: boolean; human?: string; tech?: string; kind?: string; error?: { human?: string; tech?: string; kind?: string }; summary?: any; state?: any }
 export interface RunOutputEvent { type: 'stdout' | 'stderr' | 'exit'; text?: string; code?: number | null }
 export interface RunResult { code: number; stdout: string; stderr: string; timedOut?: boolean }
-export interface UpdateState { phase: string; version?: string; latest?: string; percent?: number; error?: string }
+export interface UpdateState { phase: string; version?: string; latest?: string; percent?: number; error?: string; stage?: string }
 
 export interface Api {
   listCourses(): Promise<CourseMeta[]>;

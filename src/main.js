@@ -698,7 +698,7 @@ async function checkUpdateOnStart() {
     const tmpRoot = path.join(ensureTempRoot(), 'update-' + res.version);
     ctx.tmpRoot = tmpRoot;
     cleanupUpdateDir(tmpRoot);
-    const { newDir } = await updater.downloadUpdate(res.asset, tmpRoot, (p) => { if (!ctx.aborted) emitUpdate({ phase: 'downloading', latest: res.latest, percent: Math.min(99, p.percent || 0) }); }, ctx.controller.signal);
+    const { newDir } = await updater.downloadUpdate(res.asset, tmpRoot, (p) => { if (!ctx.aborted) emitUpdate({ phase: 'downloading', latest: res.latest, stage: p.stage || 'download', percent: Math.min(99, p.percent || 0) }); }, ctx.controller.signal);
     if (ctx.aborted) { cleanupUpdateDir(tmpRoot); return; }
     pendingUpdate = { tmpRoot, newDir, appDir: path.dirname(process.execPath), exePath: process.execPath };
     emitUpdate({ phase: 'installing', latest: res.latest, percent: 100 });
