@@ -238,160 +238,83 @@ function extractZip(zipPath, destDir, onProgress) {
   });
 }
 
-function shQuote(s) { return "'" + String(s).split("'").join("'\\''") + "'"; }
-function safeDeleted(deletedFiles) { return (deletedFiles || []).filter((r) => patchCore.isSafeRel(r) && !String(r).includes('"')); }
-
-// apply-скрипти: «невідмовний» режим — робимо резервну копію поточної збірки,
-// застосовуємо оновлення, а якщо копіювання впало — повертаємо backup і
-// запускаємо стару робочу версію. Лог — update-apply.log у tmpDir.
-function writeLinuxScript(tmpDir, deletedFiles = []) {
-  const script = path.join(tmpDir, 'apply-update.sh');
-  const logPath = path.join(tmpDir, 'update-apply.log');
-  const lines = [
-    '#!/bin/sh',
-    '# args: PID NEW DST EXE',
-    'PID="$1"; NEW="$2"; DST="$3"; EXE="$4"',
-    'BACKUP="$DST/../.update-backup-' + path.basename(tmpDir) + '"',
-    'LOG=' + JSON.stringify(logPath),
-    'log() { echo "$(date -Iseconds 2>/dev/null || date) $*" >> "$LOG" 2>/dev/null; }',
-    'log "wait for pid $PID"',
-    'while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done',
-    'rm -rf "$BACKUP"; mkdir -p "$BACKUP" 2>/dev/null',
-  ];
-  for (const rel of safeDeleted(deletedFiles)) lines.push('rm -rf -- "$DST"/' + shQuote(rel));
-  lines.push(
-    'if ! cp -a "$DST"/. "$BACKUP"/; then log "backup failed, abort apply"; rm -rf "$BACKUP"; exec "$EXE" >/dev/null 2>&1 & exit 0; fi',
-    'log "backup ok, applying"',
-  );
-  lines.push(
-    'if ! cp -a "$NEW"/. "$DST"/; then',
-    '  log "copy failed, restoring backup"',
-    '  cp -a "$BACKUP"/. "$DST"/ 2>/dev/null',
-    '  rm -rf "$BACKUP" "$NEW" "$0"',
-    '  chmod +x "$EXE" 2>/dev/null',
-    '  exec "$EXE" >/dev/null 2>&1 &',
-    '  exit 0',
-    'fi',
-    'rm -rf "$NEW" "$BACKUP" "$0"',
-    'chmod +x "$EXE" 2>/dev/null',
-    'log "apply done, starting new version"',
-    'if command -v setsid >/dev/null 2>&1; then setsid "$EXE" >/dev/null 2>&1 & else "$EXE" >/dev/null 2>&1 & fi',
-    'exit 0', ''
-  );
-  fs.writeFileSync(script, lines.join('\n'), { mode: 0o755 });
-  return script;
+function safeDeleted(deletedFiles) {
+  return (deletedFiles || []).filter((r) => patchCore.isSafeRel(r) && !String(r).includes('"'));
 }
 
-function writeWinScript(tmpDir, deletedFiles = []) {
-  const script = path.join(tmpDir, 'apply-update.cmd');
-  const logPath = path.join(tmpDir, 'update-apply.log').replace(/%/g, '%%');
-  // «Невідмовний» apply: backup → apply; при будь-якій помилці copy — restore backup і
-  // запуск старої версії. Якщо новий exe не запустився (start повернув помилку) — теж
-  // restore. Все пишемо в update-apply.log, який main на наступному старті забирає в app.log.
-  const body = [
-    '@echo off',
-    'setlocal',
-    'set "PID=%~1"',
-    'set "NEW=%~2"',
-    'set "DST=%~3"',
-    'set "EXE=%~4"',
-    'for %%F in ("%EXE%") do set "EXENAME=%%~nxF"',
-    'set "BACKUP=%DST%\\.update-backup-' + path.basename(tmpDir) + '"',
-    'set "LOG=' + logPath + '"',
-    'call :log "wait for pid %PID%"',
-    ':wait',
-    'tasklist /FI "PID eq %PID%" 2>nul | findstr /C:" %PID% " >nul && (timeout /t 1 /nobreak >nul & goto wait)',
-    'call :log "pid gone, wait 2s"',
-    'ping -n 3 127.0.0.1 >nul',
-    'if exist "%BACKUP%" rmdir /S /Q "%BACKUP%" >nul 2>&1',
-    'mkdir "%BACKUP%" >nul 2>&1',
-    'call :log "backup start"',
-    'robocopy "%DST%" "%BACKUP%" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>&1',
-    'if errorlevel 8 (call :log "backup failed" & rmdir /S /Q "%BACKUP%" >nul 2>&1 & start "" "%EXE%" & exit /b 0)',
-    'if not exist "%BACKUP%\\%EXENAME%" (call :log "backup incomplete" & rmdir /S /Q "%BACKUP%" >nul 2>&1 & start "" "%EXE%" & exit /b 0)',
-    'call :log "backup ok, applying"',
-    'robocopy "%NEW%" "%DST%" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>&1',
-    'if errorlevel 8 goto restore',
-    'fc /b "%NEW%\\resources\\app.asar" "%DST%\\resources\\app.asar" >nul 2>&1',
-    'if errorlevel 1 (call :log "app.asar not replaced" & goto restore_after)',
-    'fc /b "%NEW%\\%EXENAME%" "%DST%\\%EXENAME%" >nul 2>&1',
-    'if errorlevel 1 (call :log "exe not replaced" & goto restore_after)',
-    'call :log "apply done, starting new version"',
-    'start "" "%EXE%"',
-    'if errorlevel 1 goto restore_after',
-    'ping -n 5 127.0.0.1 >nul',
-    'tasklist /FI "IMAGENAME eq %EXENAME%" 2>nul | findstr /I "%EXENAME%" >nul || (call :log "new version did not stay alive" & goto restore_after)',
-    'rmdir /S /Q "%NEW%" >nul 2>&1',
-    'rmdir /S /Q "%BACKUP%" >nul 2>&1',
-    'del "%~f0" >nul 2>&1',
-    'exit /b 0',
-    ':restore',
-    'call :log "copy failed, restoring backup"',
-    'robocopy "%BACKUP%" "%DST%" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>&1',
-    'rmdir /S /Q "%BACKUP%" >nul 2>&1',
-    'rmdir /S /Q "%NEW%" >nul 2>&1',
-    'del "%~f0" >nul 2>&1',
-    'start "" "%EXE%"',
-    'exit /b 0',
-    ':restore_after',
-    'call :log "restoring backup"',
-    'if exist "%BACKUP%" robocopy "%BACKUP%" "%DST%" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>&1',
-    'rmdir /S /Q "%BACKUP%" >nul 2>&1',
-    'start "" "%EXE%"',
-    'del "%~f0" >nul 2>&1',
-    'exit /b 0',
-    ':log',
-    'echo %~1>>"%LOG%"',
-    'exit /b 0',
-    '',
-  ];
-  const deleteLines = safeDeleted(deletedFiles).flatMap((rel) => {
-    const winRel = rel.split('/').join('\\');
-    return [
-      'rmdir /S /Q "%DST%\\' + winRel + '" >nul 2>&1',
-      'del /F /Q "%DST%\\' + winRel + '" >nul 2>&1',
-    ];
-  });
-  const backupIdx = body.indexOf('robocopy "%DST%" "%BACKUP%" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>&1');
-  const fullBody = deleteLines.length && backupIdx >= 0
-    ? body.slice(0, backupIdx).concat(deleteLines, body.slice(backupIdx))
-    : body;
-  fs.writeFileSync(script, fullBody.join('\r\n'), 'utf8');
-  return script;
+// Текст apply-раннера (node/ELECTRON_RUN_AS_NODE). Це один і той самий код для Windows і Linux:
+// ніяких cmd/robocopy/sh/VBS — лише нативні fs-функції Node, тому будь-які шляхи (кирилиця,
+// пробіли, %, лапки, \\server\share) проходять як є, без екранування під shell.
+function applyRunnerSource() {
+  return [
+    "'use strict';",
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    "const { spawn } = require('node:child_process');",
+    "const cfgFile = process.argv[2];",
+    "const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));",
+    "const LOG = cfg.log;",
+    "function log(m) { try { fs.appendFileSync(LOG, new Date().toISOString() + ' ' + m + '\\n'); } catch (_) {} }",
+    "function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }",
+    "function alive(pid) { try { process.kill(pid, 0); return true; } catch (_) { return false; } }",
+    "async function waitPid(pid) { let n = 0; while (alive(pid)) { if (++n > 300) { log('pid still alive after 30s, continuing'); break; } await sleep(200); } }",
+    "function rm(p) { try { fs.rmSync(p, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }); } catch (_) {} }",
+    "function copyTree(src, dst) { fs.cpSync(src, dst, { recursive: true, force: true, dereference: false, verbatimSymlinks: true }); }",
+    "function sameFile(a, b) { try { const x = fs.readFileSync(a), y = fs.readFileSync(b); return x.length === y.length && x.equals(y); } catch (_) { return false; } }",
+    "function startApp() { try { spawn(cfg.exePath, [], { cwd: cfg.appDir, detached: true, stdio: 'ignore' }).unref(); } catch (e) { log('start failed: ' + e.message); } }",
+    "(async () => {",
+    "  log('wait for pid ' + cfg.pid);",
+    "  await waitPid(cfg.pid);",
+    "  log('pid gone, wait 2s');",
+    "  await sleep(2000);",
+    "  for (const rel of cfg.deletedFiles || []) rm(path.join(cfg.appDir, rel));",
+    "  if (cfg.backupDir) rm(cfg.backupDir);",
+    "  try { copyTree(cfg.appDir, cfg.backupDir); } catch (e) { log('backup failed, abort apply: ' + (e && e.message || e)); rm(cfg.backupDir); startApp(); process.exit(0); }",
+    "  log('backup ok, applying');",
+    "  try { copyTree(cfg.newDir, cfg.appDir); } catch (e) { log('copy failed: ' + (e && e.message || e)); }",
+    "  const checkFiles = [path.join('resources', 'app.asar'), path.basename(cfg.exePath)];",
+    "  let ok = true;",
+    "  for (const rel of checkFiles) { if (!sameFile(path.join(cfg.newDir, rel), path.join(cfg.appDir, rel))) { log(rel + ' not replaced'); ok = false; } }",
+    "  if (!ok) {",
+    "    log('restoring backup');",
+    "    try { copyTree(cfg.backupDir, cfg.appDir); } catch (e) { log('restore failed: ' + (e && e.message || e)); }",
+    "    rm(cfg.backupDir); startApp(); process.exit(0);",
+    "  }",
+    "  log('apply done, starting new version');",
+    "  rm(cfg.newDir); rm(cfg.backupDir);",
+    "  try { fs.unlinkSync(cfg.script); } catch (_) {}",
+    "  startApp();",
+    "  process.exit(0);",
+    "})();",
+    ''
+  ].join('\n');
 }
 
-// Після виходу програми замінює файли в теці застосунку і перезапускає його.
-// Запуск apply-скрипта на Windows — БЕЗ видимого вікна консолі.
-// Раніше spawn('cmd.exe', ['/c', script], { windowsHide: true }) на Windows показував
-// чорне вікно cmd (у ньому було видно findstr /C:" <pid> " — рядок очікування PID
-// в apply-update.cmd). Тепер пишемо VBS-обгортку і запускаємо її через wscript:
-// вона стартує cmd з WindowStyle 0 (приховане вікно) — консоль не з'являється.
-function writeWinHiddenLauncher(tmpDir, script) {
-  // Запуск apply-update.cmd з ПРИХОВАНИМ вікном: wscript.exe (без консолі) -> VBS ->
-  // WScript.Shell.Run("cmd.exe /c ...", 0, False). windowStyle=0 ховає вікно cmd,
-  // тому чорне вікно з findstr/PID більше не з'являється.
-  const vbs = path.join(tmpDir, 'apply-update.vbs');
-  const body = [
-    'Set sh = CreateObject("WScript.Shell")',
-    'Set a = WScript.Arguments',
-    'q = Chr(34)',
-    's = q & q & a(0) & q & " " & a(1) & " " & q & a(2) & q & " " & q & a(3) & q & " " & q & a(4) & q & q',
-    'sh.Run "cmd.exe /c " & s, 0, False',
-    '',
-  ].join('\r\n');
-  fs.writeFileSync(vbs, body, 'utf8');
-  return vbs;
+function writeApplyRunner(tmpDir) {
+  const script = path.join(tmpDir, 'apply-update.js');
+  fs.writeFileSync(script, applyRunnerSource(), 'utf8');
+  return script;
 }
 
 function launchApply({ tmpDir, newDir, appDir, exePath, deletedFiles = [], platform = process.platform, pid = process.pid, spawnFn = spawn }) {
-  if (platform === 'win32') {
-    const script = writeWinScript(tmpDir, deletedFiles);
-    const vbs = writeWinHiddenLauncher(tmpDir, script);
-    // wscript.exe запускає VBS без консолі; сама VBS стартує cmd з прихованим вікном.
-    return spawnFn('wscript.exe', ['//nologo', vbs, script, String(pid), newDir, appDir, exePath], { detached: true, stdio: 'ignore' }).unref();
-  }
-  const script = writeLinuxScript(tmpDir, deletedFiles);
-  return spawnFn('/bin/sh', [script, String(pid), newDir, appDir, exePath], { detached: true, stdio: 'ignore' }).unref();
+  // Скрипт і конфіг — у UTF-8, шляхи передаються файлом (не аргументами shell): кирилиця,
+  // пробіли, % і лапки в назві теки не ламають нічого.
+  const script = writeApplyRunner(tmpDir);
+  const cfgFile = path.join(tmpDir, 'apply-update.json');
+  const cfg = {
+    pid,
+    newDir,
+    appDir,
+    exePath,
+    backupDir: path.join(appDir, '.update-backup-' + path.basename(tmpDir)),
+    deletedFiles: safeDeleted(deletedFiles),
+    log: path.join(tmpDir, 'update-apply.log'),
+    script,
+  };
+  fs.writeFileSync(cfgFile, JSON.stringify(cfg), 'utf8');
+  const opts = { detached: true, stdio: 'ignore', env: Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1' }) };
+  if (platform === 'win32') opts.windowsHide = true;
+  return spawnFn(process.execPath, [script, cfgFile], opts).unref();
 }
 
 function sha256File(file) {
@@ -542,4 +465,4 @@ async function downloadPatchUpdate(asset, opts, tmpRoot, onProgress, signal = nu
   }
 }
 
-module.exports = { parseVersion, isNewer, assetName, patchAssetName, checkForUpdate, downloadFile, extractZip, downloadUpdate, downloadPatchUpdate, launchApply, verifyExtracted, requiredRuntimeFiles, zipTotalSize, dirSizeSync, DEFAULT_REPO, MAX_PATCH_CHAIN };
+module.exports = { parseVersion, isNewer, assetName, patchAssetName, checkForUpdate, downloadFile, extractZip, downloadUpdate, downloadPatchUpdate, launchApply, applyRunnerSource, verifyExtracted, requiredRuntimeFiles, zipTotalSize, dirSizeSync, DEFAULT_REPO, MAX_PATCH_CHAIN };

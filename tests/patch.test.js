@@ -121,17 +121,18 @@ test('checkForUpdate: вибирає patch-асет саме від поточн
   assert.equal(updater.patchAssetName(2612191306, 2612200000, 'win32', 'x64'), 'LogikaOffline-patch-2612191306-2612200000-win-x64.zip');
 });
 
-test('apply-скрипти: видалення файлів перед копіюванням', () => {
+test('apply: Node-раннер з native fs, шляхи без shell-екранування', () => {
   const dir = tmpDir();
+  const appDir = path.join(dir, 'Робочий стіл', 'Logika Offline 100%');
   const fakeSpawn = () => ({ unref() {} });
-  updater.launchApply({ tmpDir: dir, newDir: dir, appDir: dir, exePath: path.join(dir, 'x.exe'), deletedFiles: ['resources/old.js'], platform: 'win32', spawnFn: fakeSpawn });
-  const cmd = fs.readFileSync(path.join(dir, 'apply-update.cmd'), 'utf8');
-  assert.ok(cmd.includes('rmdir /S /Q "%DST%' + BS + 'resources' + BS + 'old.js"'), cmd);
-  assert.ok(cmd.includes('del /F /Q "%DST%' + BS + 'resources' + BS + 'old.js"'), cmd);
-  assert.ok(cmd.indexOf('rmdir /S /Q "%DST%') < cmd.indexOf('robocopy '), cmd);
-
-  updater.launchApply({ tmpDir: dir, newDir: dir, appDir: dir, exePath: path.join(dir, 'x'), deletedFiles: ["a'b.js"], platform: 'linux', spawnFn: fakeSpawn });
-  const sh = fs.readFileSync(path.join(dir, 'apply-update.sh'), 'utf8');
-  assert.ok(sh.includes('rm -rf -- "$DST"/' + "'a'" + BS + "''b.js'"), sh);
-  assert.ok(sh.indexOf('rm -rf -- "$DST"/') < sh.indexOf('cp -a '), sh);
+  updater.launchApply({ tmpDir: dir, newDir: path.join(dir, 'new'), appDir, exePath: path.join(appDir, 'Logika Offline.exe'), deletedFiles: ['resources/old.js', '../evil'], platform: 'win32', pid: 1234, spawnFn: fakeSpawn });
+  const script = fs.readFileSync(path.join(dir, 'apply-update.js'), 'utf8');
+  assert.ok(script.includes('fs.cpSync'), script);
+  assert.ok(!/robocopy|cmd\.exe|xcopy|wscript/i.test(script), script);
+  const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'apply-update.json'), 'utf8'));
+  assert.equal(cfg.appDir, appDir);
+  assert.equal(cfg.pid, 1234);
+  assert.deepEqual(cfg.deletedFiles, ['resources/old.js']);
+  assert.ok(cfg.backupDir.startsWith(appDir));
 });
+
