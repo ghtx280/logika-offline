@@ -133,6 +133,6 @@ test('apply: Node-раннер з native fs, шляхи без shell-екран�
   assert.equal(cfg.appDir, appDir);
   assert.equal(cfg.pid, 1234);
   assert.deepEqual(cfg.deletedFiles, ['resources/old.js']);
-  assert.ok(cfg.backupDir.startsWith(appDir));
+  assert.ok(!cfg.backupDir.startsWith(appDir) && path.basename(cfg.backupDir).startsWith('.update-backup-'));
 });
 
