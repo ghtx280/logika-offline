@@ -685,6 +685,7 @@ function emitUpdate(patch) {
 function cleanupUpdateDir(dir) { try { if (dir) fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {} }
 async function checkUpdateOnStart() {
   if (!app.isPackaged || process.env.LOGIKA_NO_UPDATE) { emitUpdate({ phase: 'idle' }); return; }
+  if (updateActive) return;
   const ctx = { aborted: false, controller: new AbortController(), delayTimer: null, delayResolve: null, tmpRoot: null };
   updateActive = ctx;
   try {
@@ -709,13 +710,14 @@ async function checkUpdateOnStart() {
     app.quit();
   } catch (e) {
     if (ctx.aborted) logLine('update', 'postponed by user');
-    else { logLine('update', 'check/download failed: ' + String(e && e.message || e).slice(0, 300)); emitUpdate({ phase: 'idle' }); }
+    else { logLine('update', 'check/download failed: ' + String(e && e.message || e).slice(0, 300)); emitUpdate({ phase: 'error', error: String(e && e.message || e).slice(0, 300) }); }
     if (pendingUpdate && pendingUpdate.tmpRoot === ctx.tmpRoot) { pendingUpdate = null; cleanupUpdateDir(ctx.tmpRoot); }
   } finally {
     if (updateActive === ctx) updateActive = null;
   }
 }
 ipcMain.handle('update:state', () => updateState);
+ipcMain.handle('update:retry', () => { if (updateActive) return false; checkUpdateOnStart(); return true; });
 ipcMain.handle('update:postpone', () => {
   if (quitting) return false;
   const ctx = updateActive;

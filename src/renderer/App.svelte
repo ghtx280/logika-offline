@@ -74,6 +74,13 @@
   const isTask = $derived(app.view === 'task');
   const showChrome = $derived(app.view === 'home' || app.view === 'task');
   const dotState = $derived(app.syncDot.state);
+  const updateStatus = $derived(
+    app.update.phase === 'checking' ? 'перевірка оновлень…'
+    : app.update.phase === 'downloading' ? `завантаження оновлення ${Math.round(app.update.percent || 0)}%`
+    : app.update.phase === 'installing' ? 'встановлення оновлення…'
+    : app.update.phase === 'error' ? 'не вдалося перевірити оновлення'
+    : ''
+  );
 </script>
 <svelte:window onkeydown={onKey} />
 <div class="flex h-screen flex-col overflow-hidden bg-[linear-gradient(180deg,#f6f2fd_0%,#efe9fa_100%)] font-sans text-[#241536] antialiased">
@@ -85,8 +92,8 @@
           <span>Logika <span class="font-semibold text-[#9b6dd6]">Offline</span></span>
           {#if showChrome}<span class="pulse-dot ml-1 {dotState === 'syncing' ? 'syncing' : dotState === 'error' ? 'error' : ''}"></span>{/if}
           {#if showChrome && app.syncDot.label && app.syncDot.state !== 'hidden'}<span class="text-[11px] font-semibold {app.syncDot.state === 'error' ? 'text-[#b3261e]' : 'text-[#7a6a94]'}">{app.syncDot.label}</span>{/if}
-          {#if app.update.phase !== 'idle' && app.update.phase !== 'checking'}
-            <span class="ml-2 inline-flex items-center gap-1.5 rounded-full bg-[#ede4ff] px-2.5 py-1 text-[11px] font-bold text-[#5b21b6]"><span class="spinner sm"></span>Оновлення {app.update.latest || ''}</span>
+          {#if app.update.phase !== 'idle'}
+            <span class="ml-2 inline-flex items-center gap-1.5 rounded-full bg-[#ede4ff] px-2.5 py-1 text-[11px] font-bold text-[#5b21b6]"><span class="spinner sm"></span>{app.update.phase === 'checking' ? 'Перевірка оновлень…' : app.update.phase === 'error' ? 'Помилка оновлення' : 'Оновлення ' + (app.update.latest || '')}</span>
           {/if}
         </div>
         <div class="relative flex items-center gap-2.5">
@@ -141,6 +148,11 @@
     {#if app.view === 'home' && app.content}<HomeView />{/if}
     {#if app.view === 'task' && app.currentTask}{#key app.mechKey}<TaskView />{/key}{/if}
   </div>
+
+  <footer class="flex shrink-0 items-center justify-center gap-2 px-4 pb-1.5 pt-0.5 text-[10px] leading-none text-[#9a8bb8]">
+    <span>Logika Offline, версія {app.update.version || '…'}</span>
+    {#if updateStatus}<span class="{app.update.phase === 'error' ? 'font-semibold text-[#b3261e]' : ''}">• {updateStatus}</span>{/if}
+  </footer>
 
   <AnswerModal />
   <NeedModal />

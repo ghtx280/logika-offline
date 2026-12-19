@@ -47,6 +47,7 @@ contextBridge.exposeInMainWorld('api', {
   // оновлення / вихід
   getUpdateState: () => ipcRenderer.invoke('update:state'),
   postponeUpdate: () => ipcRenderer.invoke('update:postpone'),
+  retryUpdate: () => ipcRenderer.invoke('update:retry'),
   onUpdateState: (cb) => { const l = (_e, p) => cb(p); ipcRenderer.on('update:state', l); return () => ipcRenderer.removeListener('update:state', l); },
   onBeforeQuit: (cb) => { const l = () => cb(); ipcRenderer.on('app:before-quit', l); return () => ipcRenderer.removeListener('app:before-quit', l); },
   quitReady: () => ipcRenderer.invoke('app:quitReady'),
