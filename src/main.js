@@ -671,8 +671,14 @@ function createWindow() {
   if (devUrl) win.loadURL(devUrl);
   else win.loadFile(path.join(__dirname, '..', 'dist', 'renderer', 'index.html'));
   // Відкривати одразу розгорнутим на весь екран (не fullscreen — зі звичайною рамкою/таскбаром).
-  // Показуємо вікно лише після першого пейнта рендерера (перший кадр — сплеш-екран).
-  win.once('ready-to-show', () => { try { win.maximize(); win.show(); } catch (_) {} });
+  // Вікно показуємо НЕ чекаючи ready-to-show: на Windows він може прийти дуже пізно
+  // (або не прийти, поки вантажиться великий asar), і користувач бачив лише курсор
+  // завантаження без вікна. Показуємо одразу (перший кадр — сплеш, App.svelte гейтить UI),
+  // а ready-to-show лишаємо як додаткову спробу, якщо вікно ще не показане.
+  let shown = false;
+  const showNow = () => { if (shown || !win || win.isDestroyed()) return; shown = true; try { win.maximize(); win.show(); } catch (_) {} };
+  showNow();
+  win.once('ready-to-show', showNow);
   // Закриття хрестиком: спершу даємо renderer'у зберегти відкладений код, потім виходимо.
   win.on('close', (e) => {
     if (quitting) return;
@@ -949,11 +955,24 @@ if (!gotLock) {
     // курсів/профілів (диск) стартують одночасно, поки сплеш на екрані.
     runStartupDiagnostics();
     checkUpdateOnStart();
-    win.webContents.once('did-finish-load', () => {
-      const st = (updateState.phase === 'boot' && lastUpdateSent && lastUpdateSent.phase) ? lastUpdateSent : updateState;
-      send('update:state', st);
+    // Рендерер отримує актуальний стан оновлення після кожного завантаження сторінки
+    // (а також події update:state, які приходять до did-finish-load, потрапляють у
+    // чергу і обробляються в рендерері після підписки — але для надійності дублюємо
+    // актуальний знімок при did-finish-load).
+    win.webContents.on('did-finish-load', () => {
+      send('update:state', updateState);
       send('startup:state', startupState);
     });
+    // Страховка: якщо сторінка не встигла завантажитись за 3 с (битий asar/повільний диск) —
+    // показуємо вікно з повідомленням, щоб користувач не дивився на порожнечу.
+    const loadGuard = setTimeout(() => {
+      try {
+        if (win && !win.isDestroyed() && !win.webContents.isLoading()) return;
+        if (win && !win.isDestroyed()) { win.show(); }
+        logLine('startup', 'сторінка не завантажилась за 3 с — вікно показано, чекаємо');
+      } catch (_) {}
+    }, 3000);
+    win.webContents.once('did-finish-load', () => clearTimeout(loadGuard));
   });
   app.on('window-all-closed', () => { if (!quitting && !pendingUpdate) app.quit(); });
 }
