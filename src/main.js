@@ -707,6 +707,17 @@ function readUpdateGuard() { try { return readJson(updateGuardFile()); } catch (
 function writeUpdateGuard(obj) { try { fs.writeFileSync(updateGuardFile(), JSON.stringify(obj)); } catch (_) {} }
 function updateGuardState(g) { return g && g.state ? String(g.state) : (g && g.toVersion ? 'applying' : ''); }
 function clearUpdateGuard() { try { fs.rmSync(updateGuardFile(), { force: true }); } catch (_) {} }
+// «Застряглий» apply: guard у стані applying, але apply-процес уже не живий
+// (staging/apply.lock відсутній або PID мертвий) — це не цикл, а збій запуску apply;
+// дозволяємо повторну спробу, щоб не блокувати оновлення назавжди.
+function updateApplyDead() {
+  const lf = path.join(tempRoot(), 'staging', 'apply.lock');
+  if (!fs.existsSync(lf)) return true;
+  let pid = 0;
+  try { pid = Number(JSON.parse(fs.readFileSync(lf, 'utf8')).pid || 0); } catch (_) {}
+  if (!(pid > 0)) return true;
+  try { process.kill(pid, 0); return false; } catch (_) { return true; }
+}
 // Бюджет стартового аналізу — обмежує лише ЕТАП ПЕРЕВІРКИ (до відповіді GitHub
 // Releases: чи є оновлення). Якщо оновлення знайдено і пішло завантаження
 // (дельта-патч типово ~1.5 МБ, повний архів ~190 МБ), бюджет більше не ріже
@@ -870,6 +881,7 @@ async function checkUpdateOnStart() {
     if (ctx.aborted) { pendingUpdate = null; cleanupUpdateDir(tmpRoot); return; }
     writeUpdateGuard({ state: 'applying', fromVersion: String(BUILD_VERSION), toVersion: String(res.version), at: Date.now() });
     logLine('update', 'оновлення готове, перезапуск для застосування ' + res.latest);
+    logLine('update', 'виклик app.quit() для застосування оновлення');
     app.quit();
   } catch (e) {
     if (ctx.aborted) {
@@ -938,6 +950,9 @@ function finishQuit() {
   if (quitTimer) { clearTimeout(quitTimer); quitTimer = null; }
   if (quitReadyListener) { try { ipcMain.removeListener('app:quitReady', quitReadyListener); } catch (_) {} quitReadyListener = null; }
   try { app.quit(); } catch (_) {}
+  // Якщо Electron не вийшов за 1.5 с (вікно/процес застрягли) — виходимо примусово,
+  // щоб will-quit все одно запустив apply-оновлення.
+  setTimeout(() => { try { app.exit(0); } catch (_) {} }, 1500);
 }
 function requestQuitFlush() {
   if (quitting) return;
@@ -959,6 +974,7 @@ app.on('will-quit', () => {
   if (pendingUpdate) {
     try {
       logLine('update', 'applying ' + pendingUpdate.newDir);
+    logLine('update', 'will-quit reached, pendingUpdate tmp=' + pendingUpdate.tmpRoot + ' new=' + pendingUpdate.newDir + ' platform=' + process.platform);
       const appDir = pendingUpdate.appDir;
       let runtimeExe = process.execPath;
       let runAsNode = true;
@@ -1050,6 +1066,7 @@ if (!gotLock) {
     // версії) / failed (apply відкотився) / rollback-failed.
     try {
       const g = readUpdateGuard();
+      logLine('update', 'guard diag: ' + JSON.stringify(g || null) + ' applyDead=' + updateApplyDead() + ' tmp=' + tempRoot());
       if (g && g.toVersion) {
         const gs = updateGuardState(g);
         if (String(g.toVersion) === String(BUILD_VERSION) || gs === 'done') {
@@ -1059,8 +1076,13 @@ if (!gotLock) {
           logLine('update', 'попереднє оновлення ' + g.fromVersion + ' -> ' + g.toVersion + ' не вдалось (' + gs + ') — можна повторити вручну');
           updateGuardLoop = { fromVersion: String(g.fromVersion), toVersion: String(g.toVersion), manual: true };
         } else if (String(g.fromVersion) === String(BUILD_VERSION) && g.at && (Date.now() - Number(g.at) < 3600 * 1000)) {
-          logLine('update', 'УВАГА: попередня спроба оновитись ' + g.fromVersion + ' -> ' + g.toVersion + ' не змінила версію — повторювати не будемо, щоб не зациклитись');
-          updateGuardLoop = { fromVersion: String(g.fromVersion), toVersion: String(g.toVersion) };
+          if (updateApplyDead()) {
+            logLine('update', 'попередній apply не запустився (guard applying, apply.lock немає/мертвий) — дозволяємо повторну спробу');
+            clearUpdateGuard();
+          } else {
+            logLine('update', 'УВАГА: попередня спроба оновитись ' + g.fromVersion + ' -> ' + g.toVersion + ' не змінила версію — повторювати не будемо, щоб не зациклитись');
+            updateGuardLoop = { fromVersion: String(g.fromVersion), toVersion: String(g.toVersion) };
+          }
         }
       }
     } catch (_) {}
