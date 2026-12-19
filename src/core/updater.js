@@ -43,19 +43,69 @@ async function fetchJson(url, timeoutMs = 10000) {
   } finally { clearTimeout(t); }
 }
 
-async function checkForUpdate({ repo = DEFAULT_REPO, current, platform = process.platform, arch = process.arch, fetchJson: fj = fetchJson } = {}) {
-  const rel = await fj('https://api.github.com/repos/' + repo + '/releases/latest', 10000);
+// Максимум ланцюжка патчів: v → v1 → v2 → … → latest. Якщо потрібно більше кроків
+// (або якоїсь ланки немає) — качаємо повний архів останнього релізу.
+const MAX_PATCH_CHAIN = 3;
+
+async function checkForUpdate({ repo = DEFAULT_REPO, current, platform = process.platform, arch = process.arch, fetchJson: fj = fetchJson, releases = null } = {}) {
+  // releases — список релізів (від нового до старого), передається з тестів/кешу;
+  // інакше: /releases/latest (як раніше, для сумісності з тестами/фейковими fetch)
+  // і повний список релізів, потрібний лише коли є проміжні версії.
+  let rels;
+  if (Array.isArray(releases)) {
+    rels = releases;
+  } else {
+    const latest = await fj('https://api.github.com/repos/' + repo + '/releases/latest', 10000);
+    const list = await fj('https://api.github.com/repos/' + repo + '/releases?per_page=30', 10000);
+    const arr = Array.isArray(list) ? list : [];
+    rels = arr.some(r => r && (r.tag_name || r.name) === (latest && (latest.tag_name || latest.name))) ? arr : [latest].concat(arr);
+  }
+  rels = rels.filter(r => r && !r.draft).slice().sort((a, b) => parseVersion(b.tag_name || b.name) - parseVersion(a.tag_name || a.name));
+  const rel = rels[0];
   const tag = rel && (rel.tag_name || rel.name);
   if (!isNewer(tag, current)) return { available: false, current: String(current || ''), latest: String(tag || '') };
-  const wanted = assetName(parseVersion(tag), platform, arch);
-  const assets = (rel.assets || []).map(a => ({ name: a.name, url: a.browser_download_url, size: a.size, digest: a.digest || null }));
-  const pick = assets.find(a => a.name === wanted) || assets.find(a => /\.zip$/i.test(a.name) && new RegExp('-' + (platform === 'win32' ? 'win' : 'linux') + '[.-]').test(a.name));
-  if (!pick) throw new Error('У релізі ' + tag + ' немає архіву для ' + platform + '-' + arch);
+  const assetOf = (r) => {
+    const t = parseVersion(r.tag_name || r.name);
+    const wanted = assetName(t, platform, arch);
+    const assets = (r.assets || []).map(a => ({ name: a.name, url: a.browser_download_url, size: a.size, digest: a.digest || null }));
+    const pick = assets.find(a => a.name === wanted) || assets.find(a => /\.zip$/i.test(a.name) && new RegExp('-' + (platform === 'win32' ? 'win' : 'linux') + '[.-]').test(a.name));
+    return pick || null;
+  };
   const toNum = parseVersion(tag);
   const fromNum = parseVersion(current);
-  const patchWanted = patchAssetName(fromNum, toNum, platform, arch);
-  const patchPick = (fromNum > 0 && toNum > fromNum) ? (assets.find(a => a.name === patchWanted) || null) : null;
-  return { available: true, current: String(current || ''), latest: String(tag || ''), version: toNum, currentVersion: fromNum, asset: pick, patch: patchPick };
+  const latestAsset = assetOf(rel);
+  if (!latestAsset) throw new Error('У релізі ' + tag + ' немає архіву для ' + platform + '-' + arch);
+  // Шукаємо ланцюжок патчів current → v1 → v2 → … → latest (по зростанню версій).
+  // Кожен крок — патч від попередньої версії до наступної; наступна мусить бути
+  // реальним релізом (має повний архів), щоб після неї можна було йти далі.
+  const chain = [];
+  let cur = fromNum;
+  const seen = new Set([cur]);
+  while (cur < toNum && chain.length < MAX_PATCH_CHAIN) {
+    // Наступний реліз після cur: мінімальна версія > cur серед релізів з повним архівом.
+    let nextRel = null, nextNum = Infinity;
+    for (const r of rels) {
+      const t = parseVersion(r.tag_name || r.name);
+      if (t > cur && t < nextNum && assetOf(r)) { nextNum = t; nextRel = r; }
+    }
+    if (!nextRel) break;
+    const assets = (nextRel.assets || []).map(a => ({ name: a.name, url: a.browser_download_url, size: a.size, digest: a.digest || null }));
+    const patchWanted = patchAssetName(cur, nextNum, platform, arch);
+    const p = assets.find(a => a.name === patchWanted);
+    if (!p) break;
+    chain.push({ from: cur, to: nextNum, asset: p, release: nextRel });
+    seen.add(nextNum);
+    cur = nextNum;
+  }
+  const chainComplete = chain.length > 0 && cur === toNum;
+  if (chainComplete && chain.length <= MAX_PATCH_CHAIN) {
+    return {
+      available: true, current: String(current || ''), latest: String(tag || ''), version: toNum, currentVersion: fromNum,
+      asset: latestAsset, patch: chain[chain.length - 1].asset, patchChain: chain, mode: 'patch',
+    };
+  }
+  // Ланцюжок неповний (якоїсь ланки немає) або задовгий — повний архів.
+  return { available: true, current: String(current || ''), latest: String(tag || ''), version: toNum, currentVersion: fromNum, asset: latestAsset, patch: null, patchChain: null, mode: 'full' };
 }
 
 async function downloadFile(url, dest, onProgress, timeoutMs = 120000, signal = null) {
@@ -251,35 +301,41 @@ function writeWinScript(tmpDir, deletedFiles = []) {
     'call :log "wait for pid %PID%"',
     ':wait',
     'tasklist /FI "PID eq %PID%" 2>nul | findstr /C:" %PID% " >nul && (timeout /t 1 /nobreak >nul & goto wait)',
+    'call :log "pid gone, wait 2s"',
+    'ping -n 3 127.0.0.1 >nul',
     'if exist "%BACKUP%" rmdir /S /Q "%BACKUP%" >nul 2>&1',
     'mkdir "%BACKUP%" >nul 2>&1',
-    'xcopy "%DST%\\*" "%BACKUP%\\" /E /I /Y /Q >nul 2>&1',
-    'if errorlevel 1 (call :log "backup failed, abort apply" & rmdir /S /Q "%BACKUP%" >nul 2>&1 & start "" "%EXE%" & exit /b 0)',
-    'if not exist "%BACKUP%\\%EXENAME%" (call :log "backup incomplete, abort apply" & rmdir /S /Q "%BACKUP%" >nul 2>&1 & start "" "%EXE%" & exit /b 0)',
+    'call :log "backup start"',
+    'robocopy "%DST%" "%BACKUP%" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>&1',
+    'if errorlevel 8 (call :log "backup failed" & rmdir /S /Q "%BACKUP%" >nul 2>&1 & start "" "%EXE%" & exit /b 0)',
+    'if not exist "%BACKUP%\\%EXENAME%" (call :log "backup incomplete" & rmdir /S /Q "%BACKUP%" >nul 2>&1 & start "" "%EXE%" & exit /b 0)',
     'call :log "backup ok, applying"',
-    'xcopy "%NEW%\\*" "%DST%\\" /E /I /Y /Q >nul 2>&1',
-    'if errorlevel 1 goto restore',
+    'robocopy "%NEW%" "%DST%" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>&1',
+    'if errorlevel 8 goto restore',
     'fc /b "%NEW%\\resources\\app.asar" "%DST%\\resources\\app.asar" >nul 2>&1',
-    'if errorlevel 1 (call :log "app.asar not replaced, restoring backup" & goto restore_after)',
+    'if errorlevel 1 (call :log "app.asar not replaced" & goto restore_after)',
+    'fc /b "%NEW%\\%EXENAME%" "%DST%\\%EXENAME%" >nul 2>&1',
+    'if errorlevel 1 (call :log "exe not replaced" & goto restore_after)',
     'call :log "apply done, starting new version"',
     'start "" "%EXE%"',
     'if errorlevel 1 goto restore_after',
     'ping -n 5 127.0.0.1 >nul',
-    'tasklist /FI "IMAGENAME eq %EXENAME%" 2>nul | findstr /I "%EXENAME%" >nul || (call :log "new version did not stay alive, restoring backup" & goto restore_after)',
+    'tasklist /FI "IMAGENAME eq %EXENAME%" 2>nul | findstr /I "%EXENAME%" >nul || (call :log "new version did not stay alive" & goto restore_after)',
     'rmdir /S /Q "%NEW%" >nul 2>&1',
     'rmdir /S /Q "%BACKUP%" >nul 2>&1',
     'del "%~f0" >nul 2>&1',
     'exit /b 0',
     ':restore',
     'call :log "copy failed, restoring backup"',
-    'xcopy "%BACKUP%\\*" "%DST%\\" /E /I /Y /Q >nul 2>&1',
+    'robocopy "%BACKUP%" "%DST%" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>&1',
     'rmdir /S /Q "%BACKUP%" >nul 2>&1',
     'rmdir /S /Q "%NEW%" >nul 2>&1',
     'del "%~f0" >nul 2>&1',
     'start "" "%EXE%"',
     'exit /b 0',
     ':restore_after',
-    'if exist "%BACKUP%" xcopy "%BACKUP%\\*" "%DST%\\" /E /I /Y /Q >nul 2>&1',
+    'call :log "restoring backup"',
+    'if exist "%BACKUP%" robocopy "%BACKUP%" "%DST%" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>&1',
     'rmdir /S /Q "%BACKUP%" >nul 2>&1',
     'start "" "%EXE%"',
     'del "%~f0" >nul 2>&1',
@@ -296,7 +352,7 @@ function writeWinScript(tmpDir, deletedFiles = []) {
       'del /F /Q "%DST%\\' + winRel + '" >nul 2>&1',
     ];
   });
-  const backupIdx = body.indexOf('xcopy "%DST%\\*" "%BACKUP%\\" /E /I /Y /Q >nul 2>&1');
+  const backupIdx = body.indexOf('robocopy "%DST%" "%BACKUP%" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>&1');
   const fullBody = deleteLines.length && backupIdx >= 0
     ? body.slice(0, backupIdx).concat(deleteLines, body.slice(backupIdx))
     : body;
@@ -486,4 +542,4 @@ async function downloadPatchUpdate(asset, opts, tmpRoot, onProgress, signal = nu
   }
 }
 
-module.exports = { parseVersion, isNewer, assetName, patchAssetName, checkForUpdate, downloadFile, extractZip, downloadUpdate, downloadPatchUpdate, launchApply, verifyExtracted, requiredRuntimeFiles, zipTotalSize, dirSizeSync, DEFAULT_REPO };
+module.exports = { parseVersion, isNewer, assetName, patchAssetName, checkForUpdate, downloadFile, extractZip, downloadUpdate, downloadPatchUpdate, launchApply, verifyExtracted, requiredRuntimeFiles, zipTotalSize, dirSizeSync, DEFAULT_REPO, MAX_PATCH_CHAIN };

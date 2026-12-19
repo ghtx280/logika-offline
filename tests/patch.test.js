@@ -128,7 +128,7 @@ test('apply-скрипти: видалення файлів перед копі�
   const cmd = fs.readFileSync(path.join(dir, 'apply-update.cmd'), 'utf8');
   assert.ok(cmd.includes('rmdir /S /Q "%DST%' + BS + 'resources' + BS + 'old.js"'), cmd);
   assert.ok(cmd.includes('del /F /Q "%DST%' + BS + 'resources' + BS + 'old.js"'), cmd);
-  assert.ok(cmd.indexOf('rmdir /S /Q "%DST%') < cmd.indexOf('xcopy '), cmd);
+  assert.ok(cmd.indexOf('rmdir /S /Q "%DST%') < cmd.indexOf('robocopy '), cmd);
 
   updater.launchApply({ tmpDir: dir, newDir: dir, appDir: dir, exePath: path.join(dir, 'x'), deletedFiles: ["a'b.js"], platform: 'linux', spawnFn: fakeSpawn });
   const sh = fs.readFileSync(path.join(dir, 'apply-update.sh'), 'utf8');

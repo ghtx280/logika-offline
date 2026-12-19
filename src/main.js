@@ -773,8 +773,15 @@ async function checkUpdateOnStart() {
     // Перевірку завершено — бюджет старту більше не потрібен: завантаження
     // оновлення не обриваємо по таймеру (лише кнопкою «Відкласти»).
     if (ctx.budgetTimer) { clearTimeout(ctx.budgetTimer); ctx.budgetTimer = null; }
-    emitUpdate({ phase: 'downloading', latest: res.latest, percent: 0, stage: 'download', log: 'Знайдено оновлення ' + res.latest + (res.patch ? ' — завантажуємо змінені файли' : ' — завантажуємо повний архів') });
-    const tmpRoot = path.join(ensureTempRoot(), 'update-' + res.version);
+    // Ланцюжок патчів (current → v1 → v2 → … → latest): застосовуємо патчі ПОСЛІДОВНО
+    // поверх копії поточної версії (в tmp), накопичуючи зміни. Якщо якийсь крок не
+    // вдався — fallback на повний архів.
+    const patchChain = (res.patchChain && res.patchChain.length) ? res.patchChain : (res.patch ? [{ from: res.currentVersion, to: res.version, asset: res.patch }] : null);
+    const chainMode = !!patchChain;
+    emitUpdate({ phase: 'downloading', latest: res.latest, percent: 0, stage: 'download', log: 'Знайдено оновлення ' + res.latest + (chainMode ? (patchChain.length > 1 ? ' — завантажуємо змінені файли (' + patchChain.length + ' патчі)' : ' — завантажуємо змінені файли') : ' — завантажуємо повний архів') });
+    // Стабільна тека для оновлення (одна на версію): apply-скрипт, що лишився живим
+    // після попередньої спроби, ділить її з новою — без гонок між «старим» і «новим» apply.
+    const tmpRoot = path.join(ensureTempRoot(), 'update');
     ctx.tmpRoot = tmpRoot;
     cleanupUpdateDir(tmpRoot);
     const onProgress = (p) => {
@@ -794,10 +801,34 @@ async function checkUpdateOnStart() {
     };
     const appDir = path.dirname(process.execPath);
     let result = null;
-    if (res.patch) {
+    if (patchChain) {
       try {
-        result = await updater.downloadPatchUpdate(res.patch, { fromVersion: res.currentVersion, toVersion: res.version, platform: process.platform, arch: process.arch, appDir }, tmpRoot, onProgress, ctx.controller.signal);
-        logLine('update', 'дельта-патч готовий: ' + res.currentVersion + ' -> ' + res.version);
+        if (patchChain.length <= 1) {
+          const step = patchChain[0];
+          result = await updater.downloadPatchUpdate(step.asset, { fromVersion: step.from, toVersion: step.to, platform: process.platform, arch: process.arch, appDir }, tmpRoot, onProgress, ctx.controller.signal);
+          logLine('update', 'дельта-патч готовий: ' + step.from + ' -> ' + step.to);
+        } else {
+          // Кілька патчів підряд: кожен накладаємо на копію, отриману з попереднього
+          // кроку (merged → base для наступного), щоб у tmp вийшла повна версія latest.
+          let baseDir = appDir;
+          let lastDeleted = [];
+          for (let i = 0; i < patchChain.length; i++) {
+            if (ctx.aborted) throw new Error('Завантаження оновлення скасовано');
+            const step = patchChain[i];
+            const stepRoot = path.join(tmpRoot, 'step-' + i);
+            cleanupUpdateDir(stepRoot);
+            updateLog('Дельта-патч ' + (i + 1) + '/' + patchChain.length + ': ' + step.from + ' -> ' + step.to + '…');
+            const stepRes = await updater.downloadPatchUpdate(step.asset, { fromVersion: step.from, toVersion: step.to, platform: process.platform, arch: process.arch, appDir: baseDir }, stepRoot, onProgress, ctx.controller.signal);
+            logLine('update', 'дельта-патч ' + (i + 1) + '/' + patchChain.length + ' готовий: ' + step.from + ' -> ' + step.to);
+            // переносимо merged кроку як нову базу; прибираємо решту кроку
+            if (i > 0 && baseDir !== appDir) cleanupUpdateDir(baseDir);
+            baseDir = stepRes.newDir;
+            lastDeleted = (stepRes.deleted || []).concat(lastDeleted);
+            cleanupUpdateDir(stepRoot);
+            cleanupUpdateDir(path.join(tmpRoot, 'patch'));
+          }
+          result = { newDir: baseDir, deleted: lastDeleted, isPatch: true, patchMeta: { fromVersion: res.currentVersion, toVersion: res.version } };
+        }
         updateLog('Змінені файли завантажено і перевірено — готуємо встановлення…');
       } catch (pe) {
         if (ctx.aborted) throw pe;
@@ -994,10 +1025,14 @@ if (!gotLock) {
       }
     } catch (_) {}
     // прибираємо покинуті тимчасові теки попередніх сесій (root/TEMP), але не чіпаємо
-    // теку, якщо в ній лишився update-apply.log (щойно прочитаний).
+    // поточну теку оновлення 'update', якщо в ній ще живий apply-скрипт (є apply-update.*).
     try {
       const tmpBase = tempRoot();
-      if (fs.existsSync(tmpBase)) for (const n of fs.readdirSync(tmpBase)) { try { fs.rmSync(path.join(tmpBase, n), { recursive: true, force: true }); } catch (_) {} }
+      if (fs.existsSync(tmpBase)) for (const n of fs.readdirSync(tmpBase)) {
+        const d = path.join(tmpBase, n);
+        if (n === 'update') { try { if (fs.existsSync(path.join(d, 'apply-update.cmd')) || fs.existsSync(path.join(d, 'apply-update.sh'))) continue; } catch (_) {} }
+        try { fs.rmSync(d, { recursive: true, force: true }); } catch (_) {}
+      }
     } catch (_) {}
     createWindow();
     // Все стартове — паралельно: перевірка оновлення (мережа) і діагностика
