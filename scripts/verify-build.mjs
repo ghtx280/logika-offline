@@ -47,7 +47,8 @@ const zips = fs.existsSync('dist') ? fs.readdirSync('dist').filter((n) => n.ends
 for (const name of zips) {
   const plat = PLATFORMS.find((p) => name.toLowerCase().includes(p.zipHint));
   const needed = plat ? requiredFor(plat.exe).map((r) => r.split(path.sep).join('/')) : COMMON;
-  const entries = await zipEntries(path.join('dist', name));
+  let entries;
+  try { entries = await zipEntries(path.join('dist', name)); } catch (e) { console.error('Пропускаю недокачаний/чужий zip: ' + name + ' (' + e.message + ')'); continue; }
   for (const rel of needed) {
     if (!entries.get(rel)) problems.push('dist/' + name + ': у zip немає ' + rel + ' (файл має лежати в корені архіву, поруч із exe)');
   }

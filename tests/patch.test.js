@@ -133,6 +133,73 @@ test('apply: Node-раннер з native fs, шляхи без shell-екран�
   assert.equal(cfg.appDir, appDir);
   assert.equal(cfg.pid, 1234);
   assert.deepEqual(cfg.deletedFiles, ['resources/old.js']);
-  assert.equal(cfg.backupDir, path.join(dir, '.update-backup')); assert.ok(!cfg.backupDir.startsWith(appDir));
+  assert.equal(cfg.backupDir, path.join(dir, 'update-backup')); assert.ok(!cfg.backupDir.startsWith(appDir));
 });
 
+
+test('apply-раннер: порядок бекап→delete→replace, повна заміна дерева, rollback, lock', async () => {
+  const dir = tmpDir();
+  const appDir = path.join(dir, 'Робочий стіл', 'Новая папка');
+  const newDir = path.join(dir, 'staging', 'new');
+  const tmp = path.join(dir, 'logika-offline-TEMP', 'staging');
+  const guardFile = path.join(dir, 'update-guard.json');
+  fs.mkdirSync(path.join(appDir, 'resources'), { recursive: true });
+  fs.mkdirSync(path.join(newDir, 'resources'), { recursive: true });
+  fs.mkdirSync(tmp, { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'old-only.txt'), 'old');
+  fs.writeFileSync(path.join(appDir, 'keep.txt'), 'old-keep');
+  fs.writeFileSync(path.join(appDir, 'resources', 'app.asar'), 'old-asar');
+  fs.writeFileSync(path.join(appDir, 'Logika Offline.exe'), 'old-exe');
+  fs.writeFileSync(path.join(newDir, 'keep.txt'), 'new-keep');
+  fs.writeFileSync(path.join(newDir, 'resources', 'app.asar'), 'new-asar');
+  fs.writeFileSync(path.join(newDir, 'Logika Offline.exe'), 'new-exe');
+  const script = path.join(tmp, 'apply-update.js');
+  const cfgFile = path.join(tmp, 'apply-update.json');
+  const log = path.join(tmp, 'update-apply.log');
+  fs.writeFileSync(script, updater.applyRunnerSource(), 'utf8');
+  fs.writeFileSync(cfgFile, JSON.stringify({ pid: 999999, newDir, appDir, exePath: path.join(appDir, 'Logika Offline.exe'), backupDir: path.join(tmp, 'update-backup'), deletedFiles: ['keep.txt'], log, script, guardFile, fromVersion: '1', toVersion: '2', fakeLaunch: true }), 'utf8');
+  const { spawnSync } = require('node:child_process');
+  const r = spawnSync(process.execPath, [script, cfgFile], { timeout: 30000, encoding: 'utf8', env: Object.assign({}, process.env, { LOGIKA_APPLY_SETTLE_MS: '300' }) });
+  assert.equal(r.status, 0, r.stderr);
+  const logText = fs.readFileSync(log, 'utf8');
+  assert.ok(logText.includes('backup ok, applying'), logText);
+  assert.ok(logText.includes('apply done'), logText);
+  // повна заміна дерева: старого файлу немає
+  assert.equal(fs.existsSync(path.join(appDir, 'old-only.txt')), false);
+  assert.equal(fs.readFileSync(path.join(appDir, 'keep.txt'), 'utf8'), 'new-keep');
+  assert.equal(fs.readFileSync(path.join(appDir, 'resources', 'app.asar'), 'utf8'), 'new-asar');
+  assert.equal(fs.readFileSync(path.join(appDir, 'Logika Offline.exe'), 'utf8'), 'new-exe');
+  // бекап і staging прибрані після успіху, lock знятий
+  assert.equal(fs.existsSync(path.join(tmp, 'update-backup')), false);
+  assert.equal(fs.existsSync(path.join(tmp, 'apply.lock')), false);
+  assert.equal(JSON.parse(fs.readFileSync(guardFile, 'utf8')).state, 'done');
+});
+
+test('apply-раннер: новий exe не стартує → rollback відновлює старий стан і бекап', async () => {
+  const dir = tmpDir();
+  const appDir = path.join(dir, 'app');
+  const newDir = path.join(dir, 'new');
+  const tmp = path.join(dir, 'tmp');
+  const guardFile = path.join(dir, 'update-guard.json');
+  fs.mkdirSync(path.join(appDir, 'resources'), { recursive: true });
+  fs.mkdirSync(path.join(newDir, 'resources'), { recursive: true });
+  fs.mkdirSync(tmp, { recursive: true });
+  fs.writeFileSync(path.join(appDir, 'resources', 'app.asar'), 'old-asar');
+  fs.writeFileSync(path.join(appDir, 'Logika Offline.exe'), 'old-exe');
+  fs.writeFileSync(path.join(newDir, 'resources', 'app.asar'), 'new-asar');
+  fs.writeFileSync(path.join(newDir, 'Logika Offline.exe'), 'new-exe');
+  const script = path.join(tmp, 'apply-update.js');
+  const cfgFile = path.join(tmp, 'apply-update.json');
+  const log = path.join(tmp, 'update-apply.log');
+  fs.writeFileSync(script, updater.applyRunnerSource(), 'utf8');
+  fs.writeFileSync(cfgFile, JSON.stringify({ pid: 999999, newDir, appDir, exePath: path.join(appDir, 'Logika Offline.exe'), backupDir: path.join(tmp, 'update-backup'), deletedFiles: [], log, script, guardFile, fromVersion: '1', toVersion: '2' }), 'utf8');
+  const { spawnSync } = require('node:child_process');
+  const r = spawnSync(process.execPath, [script, cfgFile], { timeout: 30000, encoding: 'utf8', env: Object.assign({}, process.env, { LOGIKA_APPLY_SETTLE_MS: '300' }) });
+  assert.equal(r.status, 0, r.stderr);
+  const logText = fs.readFileSync(log, 'utf8');
+  assert.ok(logText.includes('new version did not stay alive'), logText);
+  assert.ok(logText.includes('rollback ok'), logText);
+  assert.equal(fs.readFileSync(path.join(appDir, 'resources', 'app.asar'), 'utf8'), 'old-asar');
+  assert.equal(fs.readFileSync(path.join(appDir, 'Logika Offline.exe'), 'utf8'), 'old-exe');
+  assert.equal(JSON.parse(fs.readFileSync(guardFile, 'utf8')).state, 'failed');
+});

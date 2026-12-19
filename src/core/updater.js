@@ -242,14 +242,17 @@ function safeDeleted(deletedFiles) {
   return (deletedFiles || []).filter((r) => patchCore.isSafeRel(r) && !String(r).includes('"'));
 }
 
-// Текст apply-раннера (node/ELECTRON_RUN_AS_NODE). Це один і той самий код для Windows і Linux:
-// ніяких cmd/robocopy/sh/VBS — лише нативні fs-функції Node, тому будь-які шляхи (кирилиця,
-// пробіли, %, лапки, \\server\share) проходять як є, без екранування під shell.
+// Текст apply-раннера (node/ELECTRON_RUN_AS_NODE). Один код для Windows і Linux:
+// лише нативні fs-функції Node, без shell. Порядок: бекап → видалення deletedFiles →
+// повна заміна дерева (старе, чого немає в новому, видаляється) → перевірка файлів →
+// запуск нового exe → якщо він не живе 8 с — відкат на бекап (бекап не видаляється,
+// поки відкат не підтверджено).
 function applyRunnerSource() {
   return [
     "'use strict';",
     "const fs = require('node:fs');",
     "const path = require('node:path');",
+    "const crypto = require('node:crypto');",
     "const { spawn } = require('node:child_process');",
     "const cfgFile = process.argv[2];",
     "const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));",
@@ -260,30 +263,52 @@ function applyRunnerSource() {
     "async function waitPid(pid) { let n = 0; while (alive(pid)) { if (++n > 300) { log('pid still alive after 30s, continuing'); break; } await sleep(200); } }",
     "function rm(p) { try { fs.rmSync(p, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }); } catch (_) {} }",
     "function copyTree(src, dst) { fs.cpSync(src, dst, { recursive: true, force: true, dereference: false, verbatimSymlinks: true }); }",
-    "function sameFile(a, b) { try { const x = fs.readFileSync(a), y = fs.readFileSync(b); return x.length === y.length && x.equals(y); } catch (_) { return false; } }",
-    "function startApp() { try { spawn(cfg.exePath, [], { cwd: cfg.appDir, detached: true, stdio: 'ignore' }).unref(); } catch (e) { log('start failed: ' + e.message); } }",
+    "function sameFile(a, b) { try { const sa = fs.statSync(a), sb = fs.statSync(b); if (!sa.isFile() || !sb.isFile() || sa.size !== sb.size) return false; const ha = crypto.createHash('sha256'); const hb = crypto.createHash('sha256'); const fa = fs.openSync(a, 'r'), fb = fs.openSync(b, 'r'); try { const buf = Buffer.alloc(1024 * 1024); for (;;) { const na = fs.readSync(fa, buf, 0, buf.length, null); if (na > 0) ha.update(buf.subarray(0, na)); const nb = fs.readSync(fb, buf, 0, buf.length, null); if (nb > 0) hb.update(buf.subarray(0, nb)); if (na === 0 && nb === 0) break; } } finally { try { fs.closeSync(fa); } catch (_) {} try { fs.closeSync(fb); } catch (_) {} } return ha.digest('hex') === hb.digest('hex'); } catch (_) { return false; } }",
+    "function spawnApp(exe) { if (cfg.fakeLaunch) { log('fake launch ' + exe); return { pid: process.pid, exitCode: null }; } const c = spawn(exe, [], { cwd: cfg.appDir, detached: true, stdio: 'ignore' }); c.on('error', (e) => log('start error: ' + (e && e.message || e))); c.unref(); return c; }",
+    "function startApp() { try { return spawnApp(cfg.exePath); } catch (e) { log('start failed: ' + e.message); return null; } }",
+    "function startAppDelayed() { setTimeout(() => { try { spawnApp(cfg.exePath); } catch (e) { log('start failed: ' + e.message); } }, 500); }",
+    "function unlock() { try { fs.unlinkSync(path.join(path.dirname(LOG), 'apply.lock')); } catch (_) {} }",
+    "function writeGuard(state) { try { fs.writeFileSync(cfg.guardFile, JSON.stringify({ state: state, fromVersion: cfg.fromVersion, toVersion: cfg.toVersion, at: Date.now() })); } catch (_) {} }",
+    "function replaceTree(src, dst) {",
+    "  const names = fs.readdirSync(src);",
+    "  const want = new Set(names);",
+    "  for (const name of fs.readdirSync(dst)) { if (!want.has(name)) rm(path.join(dst, name)); }",
+    "  for (const name of names) { copyTree(path.join(src, name), path.join(dst, name)); }",
+    "}",
+    "async function rollback(reason) {",
+    "  log('rollback: ' + reason);",
+    "  try { replaceTree(cfg.backupDir, cfg.appDir); log('rollback ok'); } catch (e) { log('rollback failed: ' + (e && e.message || e)); return false; }",
+    "  return true;",
+    "}",
     "(async () => {",
     "  log('wait for pid ' + cfg.pid);",
     "  await waitPid(cfg.pid);",
     "  log('pid gone, wait 2s');",
     "  await sleep(2000);",
-    "  for (const rel of cfg.deletedFiles || []) rm(path.join(cfg.appDir, rel));",
     "  if (cfg.backupDir) rm(cfg.backupDir);",
-    "  try { copyTree(cfg.appDir, cfg.backupDir); } catch (e) { log('backup failed, abort apply: ' + (e && e.message || e)); rm(cfg.backupDir); startApp(); process.exit(0); }",
+    "  try { copyTree(cfg.appDir, cfg.backupDir); } catch (e) { log('backup failed, abort apply: ' + (e && e.message || e) + ' | src=' + cfg.appDir + ' | dst=' + cfg.backupDir); rm(cfg.backupDir); startAppDelayed(); unlock(); process.exit(0); }",
     "  log('backup ok, applying');",
-    "  try { copyTree(cfg.newDir, cfg.appDir); } catch (e) { log('copy failed: ' + (e && e.message || e)); }",
+    "  try {",
+    "    for (const rel of cfg.deletedFiles || []) rm(path.join(cfg.appDir, rel));",
+    "    replaceTree(cfg.newDir, cfg.appDir);",
+    "  } catch (e) { log('copy failed: ' + (e && e.message || e)); await rollback('copy failed'); startAppDelayed(); unlock(); process.exit(0); }",
     "  const checkFiles = [path.join('resources', 'app.asar'), path.basename(cfg.exePath)];",
     "  let ok = true;",
     "  for (const rel of checkFiles) { if (!sameFile(path.join(cfg.newDir, rel), path.join(cfg.appDir, rel))) { log(rel + ' not replaced'); ok = false; } }",
-    "  if (!ok) {",
-    "    log('restoring backup');",
-    "    try { copyTree(cfg.backupDir, cfg.appDir); } catch (e) { log('restore failed: ' + (e && e.message || e)); }",
-    "    rm(cfg.backupDir); startApp(); process.exit(0);",
-    "  }",
+    "  if (!ok) { await rollback('files not replaced'); startAppDelayed(); unlock(); process.exit(0); }",
     "  log('apply done, starting new version');",
+    "  let child = null;",
+    "  try { child = spawnApp(cfg.exePath); } catch (e) { log('start failed: ' + e.message); }",
+    "  const settle = Number(cfg.settleMs != null ? cfg.settleMs : 8000);",
+    "  await sleep(settle);",
+    "  let newAlive = false;",
+    "  try { if (child && child.pid) newAlive = alive(child.pid); } catch (_) {}",
+    "  if (child && child.exitCode != null && child.exitCode !== 0) newAlive = false;",
+    "  if (!newAlive) { log('new version did not stay alive'); const rb = await rollback('new version did not stay alive'); writeGuard(rb ? 'failed' : 'rollback-failed'); startAppDelayed(); unlock(); process.exit(0); }",
+    "  writeGuard('done');",
     "  rm(cfg.newDir); rm(cfg.backupDir);",
     "  try { fs.unlinkSync(cfg.script); } catch (_) {}",
-    "  startApp();",
+    "  unlock();",
     "  process.exit(0);",
     "})();",
     ''
@@ -296,9 +321,10 @@ function writeApplyRunner(tmpDir) {
   return script;
 }
 
-function launchApply({ tmpDir, newDir, appDir, exePath, deletedFiles = [], platform = process.platform, pid = process.pid, spawnFn = spawn }) {
+function launchApply({ tmpDir, newDir, appDir, exePath, deletedFiles = [], platform = process.platform, pid = process.pid, spawnFn = spawn, guardFile = null, fromVersion = '', toVersion = '', runtimeExe = null, runAsNode = true }) {
   // Скрипт і конфіг — у UTF-8, шляхи передаються файлом (не аргументами shell): кирилиця,
-  // пробіли, % і лапки в назві теки не ламають нічого.
+  // пробіли, % і лапки в назві теки не ламають нічого. runtimeExe — окрема копія
+  // Electron/Node (з TEMP), щоб не тримати відкритим exe в appDir під час заміни.
   const script = writeApplyRunner(tmpDir);
   const cfgFile = path.join(tmpDir, 'apply-update.json');
   const cfg = {
@@ -306,15 +332,21 @@ function launchApply({ tmpDir, newDir, appDir, exePath, deletedFiles = [], platf
     newDir,
     appDir,
     exePath,
-    backupDir: path.join(tmpDir, '.update-backup'),
+    backupDir: path.join(tmpDir, 'update-backup'),
     deletedFiles: safeDeleted(deletedFiles),
     log: path.join(tmpDir, 'update-apply.log'),
     script,
+    guardFile: guardFile || '',
+    fromVersion: String(fromVersion || ''),
+    toVersion: String(toVersion || ''),
+    settleMs: Number(process.env.LOGIKA_APPLY_SETTLE_MS || 8000),
   };
   fs.writeFileSync(cfgFile, JSON.stringify(cfg), 'utf8');
-  const opts = { detached: true, stdio: 'ignore', env: Object.assign({}, process.env, { ELECTRON_RUN_AS_NODE: '1' }) };
+  try { fs.writeFileSync(path.join(tmpDir, 'apply.lock'), JSON.stringify({ pid: cfg.pid, at: Date.now(), toVersion: cfg.toVersion })); } catch (_) {}
+  const opts = { detached: true, stdio: 'ignore', env: Object.assign({}, process.env) };
+  if (runAsNode) opts.env.ELECTRON_RUN_AS_NODE = '1';
   if (platform === 'win32') opts.windowsHide = true;
-  return spawnFn(process.execPath, [script, cfgFile], opts).unref();
+  return spawnFn(runtimeExe || process.execPath, [script, cfgFile], opts).unref();
 }
 
 function sha256File(file) {
@@ -466,3 +498,4 @@ async function downloadPatchUpdate(asset, opts, tmpRoot, onProgress, signal = nu
 }
 
 module.exports = { parseVersion, isNewer, assetName, patchAssetName, checkForUpdate, downloadFile, extractZip, downloadUpdate, downloadPatchUpdate, launchApply, applyRunnerSource, verifyExtracted, requiredRuntimeFiles, zipTotalSize, dirSizeSync, DEFAULT_REPO, MAX_PATCH_CHAIN };
+// (applyRunnerSource експортовано для тестів; apply.lock — у tmpDir поруч з apply-update.json)

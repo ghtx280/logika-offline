@@ -76,7 +76,11 @@ let pendingUpdate = null;
 
 const root = () => app.getPath('userData');
 const coursesRoot = () => path.join(root(), 'courses');
-const tempRoot = () => path.join(root(), 'TEMP');
+// Тимчасові файли/бекапи/apply — окремою сусідньою текою поруч із папкою даних:
+// %APPDATA%\logika-offline-TEMP (Linux: ~/.config/logika-offline-TEMP). Дані
+// користувача (courses/profiles/logs) оновлення не чіпає, а бекап не може опинитися
+// всередині того, що копіюється.
+const tempRoot = () => root() + '-TEMP';
 function ensureTempRoot() { const d = tempRoot(); fs.mkdirSync(d, { recursive: true }); return d; }
 const profileDir = (login) => path.join(root(), 'profiles', sanitizeLogin(login));
 const progressFile = (login, courseId) => path.join(profileDir(login), 'progress-' + String(Number(courseId) || 0) + '.json');
@@ -701,6 +705,7 @@ let quitTimer = null;
 const updateGuardFile = () => path.join(root(), 'update-guard.json');
 function readUpdateGuard() { try { return readJson(updateGuardFile()); } catch (_) { return null; } }
 function writeUpdateGuard(obj) { try { fs.writeFileSync(updateGuardFile(), JSON.stringify(obj)); } catch (_) {} }
+function updateGuardState(g) { return g && g.state ? String(g.state) : (g && g.toVersion ? 'applying' : ''); }
 function clearUpdateGuard() { try { fs.rmSync(updateGuardFile(), { force: true }); } catch (_) {} }
 // Бюджет стартового аналізу — обмежує лише ЕТАП ПЕРЕВІРКИ (до відповіді GitHub
 // Releases: чи є оновлення). Якщо оновлення знайдено і пішло завантаження
@@ -763,7 +768,7 @@ async function checkUpdateOnStart() {
       emitUpdate({ phase: 'idle', latest: res.latest, log: 'Оновлень немає — запускаємо застосунок' });
       return;
     }
-    if (updateGuardLoop && String(updateGuardLoop.toVersion) === String(res.version)) {
+    if (updateGuardLoop && updateGuardLoop.manual !== true && String(updateGuardLoop.toVersion) === String(res.version)) {
       const msg = 'Попередня спроба оновитись до ' + res.latest + ' не змінила версію (' + BUILD_VERSION + '). Щоб не зациклитись, оновлення зупинено. Перезапусти програму вручну або перевір logs/app.log.';
       logLine('update', 'guard: ' + msg);
       emitUpdate({ phase: 'error', latest: res.latest, error: msg, log: 'Оновлення зупинено: версія не змінилась' });
@@ -781,7 +786,7 @@ async function checkUpdateOnStart() {
     emitUpdate({ phase: 'downloading', latest: res.latest, percent: 0, stage: 'download', log: 'Знайдено оновлення ' + res.latest + (chainMode ? (patchChain.length > 1 ? ' — завантажуємо змінені файли (' + patchChain.length + ' патчі)' : ' — завантажуємо змінені файли') : ' — завантажуємо повний архів') });
     // Стабільна тека для оновлення (одна на версію): apply-скрипт, що лишився живим
     // після попередньої спроби, ділить її з новою — без гонок між «старим» і «новим» apply.
-    const tmpRoot = path.join(ensureTempRoot(), 'update');
+    const tmpRoot = path.join(ensureTempRoot(), 'staging');
     ctx.tmpRoot = tmpRoot;
     cleanupUpdateDir(tmpRoot);
     const onProgress = (p) => {
@@ -856,14 +861,14 @@ async function checkUpdateOnStart() {
       }
     }
     if (ctx.aborted) { cleanupUpdateDir(tmpRoot); return; }
-    pendingUpdate = { tmpRoot, newDir: result.newDir, deletedFiles: result.deleted || [], appDir, exePath: process.execPath };
+    pendingUpdate = { tmpRoot, newDir: result.newDir, deletedFiles: result.deleted || [], appDir, exePath: process.execPath, toVersion: String(res.version) };
     emitUpdate({ phase: 'installing', latest: res.latest, percent: 100, log: 'Файли готові — встановлюємо оновлення і перезапускаємо…' });
     await new Promise((resolve) => {
       ctx.delayResolve = resolve;
       ctx.delayTimer = setTimeout(resolve, 600);
     });
     if (ctx.aborted) { pendingUpdate = null; cleanupUpdateDir(tmpRoot); return; }
-    writeUpdateGuard({ fromVersion: String(BUILD_VERSION), toVersion: String(res.version), at: Date.now() });
+    writeUpdateGuard({ state: 'applying', fromVersion: String(BUILD_VERSION), toVersion: String(res.version), at: Date.now() });
     logLine('update', 'оновлення готове, перезапуск для застосування ' + res.latest);
     app.quit();
   } catch (e) {
@@ -891,7 +896,14 @@ async function checkUpdateOnStart() {
   }
 }
 ipcMain.handle('update:state', () => updateState);
-ipcMain.handle('update:retry', () => { if (updateActive) return false; checkUpdateOnStart(); return true; });
+ipcMain.handle('update:retry', () => {
+  // Ручна кнопка «Повторити перевірку»: скидаємо guard-зупинку (один раз) і
+  // запускаємо перевірку заново, навіть якщо попередня спроба ще висіла.
+  updateGuardLoop = { ...(updateGuardLoop || {}), manual: true };
+  if (updateActive) { try { updateActive.controller.abort(); } catch (_) {} updateActive = null; }
+  checkUpdateOnStart();
+  return true;
+});
 ipcMain.handle('update:postpone', () => {
   if (quitting) return false;
   const ctx = updateActive;
@@ -944,7 +956,24 @@ app.on('will-quit', () => {
   if (pendingUpdate) {
     try {
       logLine('update', 'applying ' + pendingUpdate.newDir);
-      updater.launchApply({ tmpDir: pendingUpdate.tmpRoot, newDir: pendingUpdate.newDir, deletedFiles: pendingUpdate.deletedFiles || [], appDir: pendingUpdate.appDir, exePath: pendingUpdate.exePath });
+      const appDir = pendingUpdate.appDir;
+      let runtimeExe = process.execPath;
+      let runAsNode = true;
+      // Запускаємо apply з окремої копії Electron/Node у logika-offline-TEMP, щоб exe
+      // у папці програми не був відкритим і його можна було замінити (Windows EBUSY).
+      try {
+        const rtDir = path.join(ensureTempRoot(), 'runtime');
+        const rtName = process.platform === 'win32' ? 'LogikaOffline-runtime.exe' : 'logika-offline-runtime';
+        const rtExe = path.join(rtDir, rtName);
+        fs.mkdirSync(rtDir, { recursive: true });
+        if (!fs.existsSync(rtExe) || fs.statSync(rtExe).size !== fs.statSync(process.execPath).size) {
+          fs.rmSync(rtExe, { force: true });
+          fs.copyFileSync(process.execPath, rtExe);
+          if (process.platform !== 'win32') fs.chmodSync(rtExe, 0o755);
+        }
+        runtimeExe = rtExe;
+      } catch (rtErr) { logLine('update', 'runtime copy failed (fallback execPath): ' + String(rtErr && rtErr.message || rtErr).slice(0, 200)); }
+      updater.launchApply({ tmpDir: pendingUpdate.tmpRoot, newDir: pendingUpdate.newDir, deletedFiles: pendingUpdate.deletedFiles || [], appDir, exePath: pendingUpdate.exePath, guardFile: updateGuardFile(), fromVersion: String(BUILD_VERSION), toVersion: String(pendingUpdate.toVersion || ''), runtimeExe, runAsNode });
     } catch (e) { logLine('update', 'apply failed: ' + String(e && e.message || e)); }
   }
 });
@@ -1012,15 +1041,38 @@ if (!gotLock) {
       }
     } catch (_) {}
     // Перевірка «чи не зациклилось оновлення»: guard з минулої спроби.
+    // state: applying (запис перед apply) / done (apply підтвердив запуск нової
+    // версії) / failed (apply відкотився) / rollback-failed.
     try {
       const g = readUpdateGuard();
       if (g && g.toVersion) {
-        if (String(g.toVersion) === String(BUILD_VERSION)) {
+        const gs = updateGuardState(g);
+        if (String(g.toVersion) === String(BUILD_VERSION) || gs === 'done') {
           logLine('update', 'оновлення застосовано успішно: ' + g.fromVersion + ' -> ' + g.toVersion + ', guard очищено');
           clearUpdateGuard();
+        } else if (gs === 'failed' || gs === 'rollback-failed') {
+          logLine('update', 'попереднє оновлення ' + g.fromVersion + ' -> ' + g.toVersion + ' не вдалось (' + gs + ') — можна повторити вручну');
+          updateGuardLoop = { fromVersion: String(g.fromVersion), toVersion: String(g.toVersion), manual: true };
         } else if (String(g.fromVersion) === String(BUILD_VERSION) && g.at && (Date.now() - Number(g.at) < 3600 * 1000)) {
           logLine('update', 'УВАГА: попередня спроба оновитись ' + g.fromVersion + ' -> ' + g.toVersion + ' не змінила версію — повторювати не будемо, щоб не зациклитись');
           updateGuardLoop = { fromVersion: String(g.fromVersion), toVersion: String(g.toVersion) };
+        }
+      }
+    } catch (_) {}
+    // Якщо попередній apply-процес ще живий (apply.lock з живим PID) — не чіпаємо
+    // staging і чекаємо його завершення (він сам запустить нову версію).
+    try {
+      const lockFile = path.join(tempRoot(), 'staging', 'apply.lock');
+      if (fs.existsSync(lockFile)) {
+        let lockPid = 0;
+        try { lockPid = Number(JSON.parse(fs.readFileSync(lockFile, 'utf8')).pid || 0); } catch (_) {}
+        let alive = false;
+        if (lockPid > 0) { try { process.kill(lockPid, 0); alive = true; } catch (_) { alive = false; } }
+        if (alive) {
+          logLine('update', 'apply ще виконується (pid ' + lockPid + ') — чекаємо завершення');
+          updateState = { ...updateState, phase: 'installing', log: 'Завершуємо встановлення оновлення…' };
+        } else {
+          try { fs.rmSync(lockFile, { force: true }); } catch (_) {}
         }
       }
     } catch (_) {}
@@ -1030,7 +1082,7 @@ if (!gotLock) {
       const tmpBase = tempRoot();
       if (fs.existsSync(tmpBase)) for (const n of fs.readdirSync(tmpBase)) {
         const d = path.join(tmpBase, n);
-        if (n === 'update') { try { if (fs.existsSync(path.join(d, 'apply-update.cmd')) || fs.existsSync(path.join(d, 'apply-update.sh'))) continue; } catch (_) {} }
+        if (n === 'staging' && fs.existsSync(path.join(d, 'apply.lock'))) continue;
         try { fs.rmSync(d, { recursive: true, force: true }); } catch (_) {}
       }
     } catch (_) {}
