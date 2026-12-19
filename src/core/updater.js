@@ -163,6 +163,21 @@ function sha256File(file) {
   });
 }
 
+// Обов'язкові файли Electron у розпакованому застосунку: exe сам по собі
+// не запуститься без v8_context_snapshot.bin (FATAL: Error loading V8 startup
+// snapshot file), тому неповний архів не можна застосовувати поверх робочої збірки.
+function requiredRuntimeFiles(platform) {
+  const exe = platform === 'win32' ? 'Logika Offline.exe' : 'logika-offline';
+  return [exe, 'v8_context_snapshot.bin', 'snapshot_blob.bin', 'vk_swiftshader_icd.json', path.join('resources', 'app.asar')];
+}
+function verifyExtracted(dir, platform = process.platform) {
+  const missing = requiredRuntimeFiles(platform).filter((rel) => {
+    try { return !fs.statSync(path.join(dir, rel)).isFile() || fs.statSync(path.join(dir, rel)).size <= 0; } catch (_) { return true; }
+  });
+  if (missing.length) throw new Error('Архів неповний: немає файлів ' + missing.join(', ') + ' — оновлення скасовано, стара версія лишилася');
+  return true;
+}
+
 async function downloadUpdate(asset, tmpRoot, onProgress, signal = null) {
   fs.mkdirSync(tmpRoot, { recursive: true });
   const zipPath = path.join(tmpRoot, 'update.zip');
@@ -185,8 +200,9 @@ async function downloadUpdate(asset, tmpRoot, onProgress, signal = null) {
     const pct = 65 + 30 * (total ? Math.min(1, n / total) : 0);
     report(pct, { files: n });
   });
+  verifyExtracted(newDir, process.platform);
   report(95, {});
   return { zipPath, newDir };
 }
 
-module.exports = { parseVersion, isNewer, assetName, checkForUpdate, downloadFile, extractZip, downloadUpdate, launchApply, DEFAULT_REPO };
+module.exports = { parseVersion, isNewer, assetName, checkForUpdate, downloadFile, extractZip, downloadUpdate, launchApply, verifyExtracted, requiredRuntimeFiles, DEFAULT_REPO };

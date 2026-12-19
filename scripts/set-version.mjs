@@ -7,6 +7,7 @@ const f = 'src/version.js';
 const src = fs.readFileSync(f, 'utf8').replace(/BUILD_VERSION = '[^']*'/, "BUILD_VERSION = '" + v + "'");
 fs.writeFileSync(f, src);
 const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-pkg.version = '0.' + v;
+// electron-builder вимагає валідний 3-компонентний semver: '0.' + v падає з Invalid version.
+pkg.version = '0.0.' + v;
 fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
 console.log('version', v);

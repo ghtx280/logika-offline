@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { EditorView } from '@codemirror/view';
+  import { EditorView, keymap } from '@codemirror/view';
   import { basicSetup } from 'codemirror';
+  import { indentLess, indentMore } from '@codemirror/commands';
   import { Compartment, EditorState } from '@codemirror/state';
   import { python } from '@codemirror/lang-python';
-  import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
+  import { HighlightStyle, getIndentUnit, indentString, indentUnit, syntaxHighlighting } from '@codemirror/language';
   import { tags as t } from '@lezer/highlight';
   import { onMount, onDestroy } from 'svelte';
 
@@ -55,10 +56,21 @@
       onhscroll?.(has);
     }
   }
+  // Tab у базовому CodeMirror не прив'язаний і просто перекидає фокус:
+  // без виділення вставляємо відступ (4 пробіли) у всіх курсорів,
+  // з виділенням — відступаємо рядки; Shift-Tab знімає відступ.
+  function tabIndent(v: EditorView): boolean {
+    if (v.state.selection.ranges.some((r) => !r.empty)) return indentMore(v);
+    const unit = indentString(v.state, getIndentUnit(v.state));
+    v.dispatch(v.state.update(v.state.replaceSelection(unit), { scrollIntoView: true, userEvent: 'input.type' }));
+    return true;
+  }
   onMount(() => {
     view = new EditorView({
       doc: value,
       extensions: [
+        keymap.of([{ key: 'Tab', run: tabIndent, shift: indentLess, preventDefault: true }]),
+        indentUnit.of('    '),
         basicSetup, syntaxHighlighting(darkHighlight), darkTheme, python(),
         wrapComp.of(wrap ? EditorView.lineWrapping : []),
         editableComp.of([EditorView.editable.of(editable), EditorState.readOnly.of(!editable)]),
