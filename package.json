@@ -1,0 +1,87 @@
+{
+  "name": "logika-offline",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Logika Offline — портативний переглядач офлайн-курсів Logika",
+  "author": "Logika",
+  "main": "src/main.js",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:electron": "node scripts/dev.mjs",
+    "build:renderer": "vite build",
+    "start": "vite build && electron .",
+    "test": "node --test tests/*.test.js",
+    "fetch-python": "node scripts/fetch-python.mjs",
+    "dist": "vite build && electron-builder",
+    "check": "svelte-check --tsconfig ./tsconfig.json"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.28.2",
+    "svelte": "^5.61.1",
+    "svelte-check": "^4.8.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4"
+  },
+  "dependencies": {
+    "@codemirror/lang-python": "^6.2.1",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
+    "@lezer/highlight": "^1.2.5",
+    "@tabler/icons-webfont": "^3.59.0",
+    "codemirror": "^6.0.2",
+    "yauzl": "^3.2.0"
+  },
+  "build": {
+    "appId": "ua.logika.offline",
+    "productName": "Logika Offline",
+    "files": [
+      "src/**",
+      "package.json",
+      "build/icon.png",
+      "build/icon.ico",
+      "dist/renderer/**"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/python",
+        "to": "python",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "resources/sync",
+        "to": "sync",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "zip"
+      ],
+      "icon": "build/icon.ico"
+    },
+    "linux": {
+      "executableName": "logika-offline",
+      "maintainer": "Logika <support@logika.invalid>",
+      "category": "Education",
+      "target": [
+        "zip"
+      ],
+      "icon": "build/icon.png",
+      "desktop": {
+        "Name": "Logika Offline",
+        "Comment": "Офлайн-курси Logika",
+        "Icon": "logika-offline"
+      }
+    }
+  }
+}

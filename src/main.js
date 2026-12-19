@@ -1,0 +1,796 @@
+'use strict';
+const { app, BrowserWindow, ipcMain, dialog, safeStorage, Menu, shell } = require('electron');
+const fs = require('node:fs');
+const os = require('node:os');
+const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+const { sanitizeLogin, createProfileRecord, verifyPassword } = require('./core/profile');
+const { validateProgress, mergeProgress, upsertTask, summarize, emptyProgress } = require('./core/progress');
+const { findPython, runCode, createSession } = require('./core/runner');
+const { importCourseZip } = require('./core/courses');
+const { saveEssayFile, readEssayFile, deleteEssayFile } = require('./core/essayFiles');
+const updater = require('./core/updater');
+const { BUILD_VERSION } = require('./version');
+
+// Уся папка даних — поруч у AppData під іменем репозиторію: %APPDATA%/logika-offline (Win) або ~/.config/logika-offline (Linux).
+// У ній: courses/, profiles/, TEMP/, logs/, session.json — все, що належить програмі.
+// На деяких Linux-машинах GPU-процес Chromium падає й Electron завершується без вікна —
+// вимикаємо апаратне прискорення (для навчальних задач швидкості достатньо).
+// Linux (GNOME Wayland): у dev-режимі створюємо .desktop файл з іконкою, щоб
+// док/таскбар показував нашу іконку (Electron на Wayland ігнорує BrowserWindow.icon).
+if (process.platform === 'linux' && !app.isPackaged) {
+  try {
+    const fs0 = require('node:fs');
+    const os0 = require('node:os');
+    const path0 = require('node:path');
+    const appDir = path0.resolve(__dirname, '..');
+    const iconPath = path0.join(appDir, 'build', 'icon.png');
+    const electronBin = path0.join(appDir, 'node_modules', '.bin', 'electron');
+    const appsDir = path0.join(os0.homedir(), '.local', 'share', 'applications');
+    fs0.mkdirSync(appsDir, { recursive: true });
+    const desktop = [
+      '[Desktop Entry]',
+      'Type=Application',
+      'Name=Logika Offline',
+      'Comment=Офлайн-курси Logika',
+      'Exec=' + JSON.stringify(electronBin) + ' ' + JSON.stringify(appDir),
+      'Icon=' + iconPath,
+      'Terminal=false',
+      'Categories=Education;',
+      'StartupWMClass=logika-offline',
+      '',
+    ].join('\n');
+    const df = path0.join(appsDir, 'logika-offline.desktop');
+    if (!fs0.existsSync(df) || fs0.readFileSync(df, 'utf8') !== desktop) {
+      fs0.writeFileSync(df, desktop, { mode: 0o644 });
+    }
+    process.env.BAMF_DESKTOP_FILE_HINT = df;
+  } catch (_) {}
+}
+
+try { app.setDesktopName('logika-offline.desktop'); } catch (_) {}
+try { app.commandLine.appendSwitch('class', 'logika-offline'); } catch (_) {}
+
+// Linux: завжди віддаємо дерево доступності AT-SPI (для MCP computer-use-linux / скринрідерів).
+if (process.platform === 'linux') {
+  try { app.commandLine.appendSwitch('force-renderer-accessibility'); } catch (_) {}
+}
+
+// Програмний рендер Chromium (віртуальні машини/драйвери, де GPU-процес падає).
+// Лише disableHardwareAcceleration — без агресивних прапорців, які ламали відмальовку вікна.
+if (process.env.LOGIKA_SOFTWARE_RENDER !== '0') app.disableHardwareAcceleration();
+
+try {
+  const dataDir = process.env.LOGIKA_UD_DIR || path.join(app.getPath('appData'), 'logika-offline');
+  fs.mkdirSync(dataDir, { recursive: true });
+  app.setPath('userData', dataDir);
+} catch (_) {}
+
+let win = null;
+let activeSession = null;
+let quitting = false;
+let quitFlushPending = false;
+let pendingUpdate = null;
+
+const root = () => app.getPath('userData');
+const coursesRoot = () => path.join(root(), 'courses');
+const tempRoot = () => path.join(root(), 'TEMP');
+function ensureTempRoot() { const d = tempRoot(); fs.mkdirSync(d, { recursive: true }); return d; }
+const profileDir = (login) => path.join(root(), 'profiles', sanitizeLogin(login));
+const progressFile = (login, courseId) => path.join(profileDir(login), 'progress-' + String(Number(courseId) || 0) + '.json');
+const syncStateFile = (login, courseId) => path.join(profileDir(login), 'sync-' + String(Number(courseId) || 0) + '.json');
+const projectDir = (login) => path.join(profileDir(login || ''), 'project-files');
+
+function atomicWrite(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp-' + process.pid + '-' + Date.now();
+  fs.writeFileSync(tmp, data, 'utf8');
+  fs.renameSync(tmp, file);
+}
+function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+function logFile() { return path.join(root(), 'logs', 'app.log'); }
+function logLine(cat, msg) {
+  try {
+    const lf = logFile();
+    fs.mkdirSync(path.dirname(lf), { recursive: true });
+    try {
+      if (fs.existsSync(lf) && fs.statSync(lf).size > 2 * 1024 * 1024) {
+        try { fs.renameSync(lf, lf + '.1'); } catch (_) {}
+      }
+    } catch (_) {}
+    const line = new Date().toISOString() + ' [' + cat + '] ' + String(msg).slice(0, 900) + '\n';
+    fs.appendFileSync(lf, line);
+    console.log(line.trim());
+  } catch (_) {}
+}
+function send(channel, payload) { try { if (win && !win.isDestroyed()) win.webContents.send(channel, payload); } catch (_) {} }
+
+ipcMain.handle('log:write', (_e, { level, msg }) => { logLine('renderer-' + (level || 'info'), msg); return true; });
+ipcMain.handle('logs:open', async () => { fs.mkdirSync(path.dirname(logFile()), { recursive: true }); if (!fs.existsSync(logFile())) fs.writeFileSync(logFile(), ''); await shell.openPath(path.dirname(logFile())); return true; });
+
+const pythonPath = () => findPython([process.resourcesPath, path.join(__dirname, '..', 'resources')]);
+
+// --- шифрування пароля для синхронізації (локально, лише на цьому комп'ютері) ---
+function fallbackKey() {
+  let material = '';
+  try { material = fs.readFileSync('/etc/machine-id', 'utf8').trim(); } catch (_) {}
+  if (!material) { try { material = os.hostname() + ':' + os.homedir(); } catch (_) { material = 'logika-offline'; } }
+  return crypto.scryptSync(material, 'logika-offline-sync-v1', 32);
+}
+function encryptSecret(pw) {
+  const s = String(pw);
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      const enc = safeStorage.encryptString(s);
+      if (safeStorage.decryptString(enc) === s) return 'sb:' + enc.toString('base64');
+    }
+  } catch (_) {}
+  try {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', fallbackKey(), iv);
+    const ct = Buffer.concat([cipher.update(s, 'utf8'), cipher.final()]);
+    return ['fb1', iv.toString('base64'), cipher.getAuthTag().toString('base64'), ct.toString('base64')].join(':');
+  } catch (_) { return null; }
+}
+function decryptSecret(rec) {
+  const c = rec && rec.passwordCipher;
+  if (!c) return null;
+  try {
+    if (String(c).startsWith('fb1:')) {
+      const parts = String(c).split(':');
+      const decipher = crypto.createDecipheriv('aes-256-gcm', fallbackKey(), Buffer.from(parts[1], 'base64'));
+      decipher.setAuthTag(Buffer.from(parts[2], 'base64'));
+      return Buffer.concat([decipher.update(Buffer.from(parts[3], 'base64')), decipher.final()]).toString('utf8');
+    }
+    if (safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(Buffer.from(String(c).startsWith('sb:') ? String(c).slice(3) : String(c), 'base64'));
+  } catch (_) {}
+  return null;
+}
+
+// --- курси (ZIP-импорт) ---
+const courseAssetMaps = new Map();
+function clearCourseAssetCache(courseId) { if (courseId != null) { courseAssetMaps.delete(String(Number(courseId))); clearAssetDataUrlCache(); } }
+function courseDir(courseId) {
+  const cid = String(Number(courseId));
+  if (!/^\d+$/.test(cid)) return null;
+  return path.join(coursesRoot(), cid);
+}
+// Безпечний шлях усередині теки (не пропускає .., абсолютні та Windows-шляхи).
+function resolveInside(baseDir, rel) {
+  const norm = String(rel || '').replace(/\\/g, '/');
+  if (!norm || norm.startsWith('/') || /^[a-zA-Z]:/.test(norm)) return null;
+  if (norm.split('/').some(p => p === '' || p === '..')) return null;
+  const base = path.resolve(baseDir);
+  const full = path.resolve(base, norm);
+  const relToBase = path.relative(base, full);
+  if (!relToBase || relToBase.startsWith('..') || path.isAbsolute(relToBase)) return null;
+  return full;
+}
+function listCoursesSync() {
+  const out = [];
+  try {
+    if (!fs.existsSync(coursesRoot())) return out;
+    for (const name of fs.readdirSync(coursesRoot())) {
+      if (name.startsWith('.')) continue;
+      const dir = path.join(coursesRoot(), name);
+      try {
+        if (!fs.statSync(dir).isDirectory()) continue;
+        const meta = readJson(path.join(dir, 'meta.json'));
+        out.push(meta);
+      } catch (_) {}
+    }
+  } catch (_) {}
+  out.sort((a, b) => String(a.courseName).localeCompare(String(b.courseName), 'uk'));
+  return out;
+}
+ipcMain.handle('courses:list', () => listCoursesSync());
+ipcMain.handle('courses:get', (_e, { courseId }) => {
+  const dir = courseDir(courseId);
+  if (!dir) return null;
+  try {
+    const meta = readJson(path.join(dir, 'meta.json'));
+    const course = readJson(path.join(dir, 'course.json'));
+    return { meta, course };
+  } catch (_) { return null; }
+});
+ipcMain.handle('courses:importDialog', async () => {
+  const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Курс Logika Offline (ZIP)', extensions: ['zip'] }] });
+  if (r.canceled || !r.filePaths[0]) return null;
+  const zipPath = r.filePaths[0];
+  const meta = await importCourseZip(zipPath, coursesRoot(), (p) => send('courses:importProgress', p), { tmpRoot: ensureTempRoot() });
+  clearCourseAssetCache(meta.courseId);
+  logLine('courses', 'imported ' + meta.courseId + ' ' + meta.courseName);
+  return meta;
+});
+ipcMain.handle('courses:delete', async (_e, { courseId }) => {
+  const dir = courseDir(courseId);
+  if (!dir || !fs.existsSync(dir)) return { ok: true };
+  try { fs.rmSync(dir, { recursive: true, force: true }); clearCourseAssetCache(courseId); return { ok: true }; }
+  catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+});
+ipcMain.handle('materials:open', async (_e, { courseId, rel }) => {
+  try {
+    const dir = courseDir(courseId);
+    if (!dir) return false;
+    const file = resolveInside(dir, rel);
+    if (!file || !fs.existsSync(file)) return false;
+    const err = await shell.openPath(file);
+    return !err;
+  } catch (_) { return false; }
+});
+ipcMain.handle('materials:openFolder', async (_e, { courseId }) => {
+  try {
+    const dir = courseDir(courseId);
+    if (!dir) return false;
+    const mat = path.join(dir, 'materials');
+    if (!fs.existsSync(mat)) return false;
+    const err = await shell.openPath(mat);
+    return !err;
+  } catch (_) { return false; }
+});
+
+// --- вкладення ESSAY (зберігаються в профілі, не в JSON прогресу) ---
+ipcMain.handle('essayFile:save', (_e, { login, courseId, taskId, name, base64 }) => {
+  const clean = sanitizeLogin(login);
+  if (!clean) return { ok: false, error: 'Немає профілю для збереження файлу.' };
+  return saveEssayFile({ baseDir: profileDir(clean), courseId, taskId, name, base64 });
+});
+ipcMain.handle('essayFile:read', (_e, { login, rel }) => {
+  const clean = sanitizeLogin(login);
+  if (!clean) return null;
+  return readEssayFile({ baseDir: profileDir(clean), rel });
+});
+ipcMain.handle('essayFile:delete', (_e, { login, rel }) => {
+  const clean = sanitizeLogin(login);
+  if (!clean) return false;
+  return deleteEssayFile({ baseDir: profileDir(clean), rel });
+});
+const assetDataUrlCache = new Map();
+let assetDataUrlCacheSize = 0;
+const ASSET_DATA_URL_CACHE_MAX = 30 * 1024 * 1024;
+function clearAssetDataUrlCache() { assetDataUrlCache.clear(); assetDataUrlCacheSize = 0; }
+ipcMain.handle('asset:dataUrl', (_e, { courseId, rel }) => {
+  try {
+    const dir = courseDir(courseId);
+    if (!dir) return null;
+    const r = String(rel || '').replace(/\\/g, '/');
+    if (!r || !(r.startsWith('assets/') || r.startsWith('materials/'))) return null;
+    const file = resolveInside(dir, r);
+    if (!file || !fs.existsSync(file)) return null;
+    const key = dir + ':' + r;
+    if (assetDataUrlCache.has(key)) return assetDataUrlCache.get(key);
+    const mime = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp', pdf: 'application/pdf' }[path.extname(r).slice(1).toLowerCase()] || 'application/octet-stream';
+    const url = 'data:' + mime + ';base64,' + fs.readFileSync(file).toString('base64');
+    if (url.length <= ASSET_DATA_URL_CACHE_MAX) {
+      while (assetDataUrlCacheSize + url.length > ASSET_DATA_URL_CACHE_MAX && assetDataUrlCache.size) {
+        const firstKey = assetDataUrlCache.keys().next().value;
+        assetDataUrlCacheSize -= String(assetDataUrlCache.get(firstKey)).length;
+        assetDataUrlCache.delete(firstKey);
+      }
+      assetDataUrlCache.set(key, url);
+      assetDataUrlCacheSize += url.length;
+    }
+    return url;
+  } catch (_) { return null; }
+});
+
+// --- профілі / сесія ---
+function listProfilesSync() {
+  const out = [];
+  try {
+    const base = path.join(root(), 'profiles');
+    if (!fs.existsSync(base)) return out;
+    for (const name of fs.readdirSync(base)) {
+      const f = path.join(base, name, 'profile.json');
+      if (!fs.existsSync(f)) continue;
+      try {
+        const rec = readJson(f);
+        out.push({ login: rec.login, fullName: rec.fullName || '', studentId: rec.studentId || null });
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return out.sort((a, b) => String(a.login).localeCompare(String(b.login)));
+}
+ipcMain.handle('profiles:list', () => listProfilesSync());
+function publicProfile(rec) {
+  return { login: rec.login, studentId: rec.studentId || null, fullName: rec.fullName || '', groupId: rec.groupId || null };
+}
+ipcMain.handle('profile:create', (_e, { login, password }) => {
+  const clean = sanitizeLogin(login);
+  if (!clean) throw new Error('Порожній логін');
+  const file = path.join(profileDir(clean), 'profile.json');
+  if (fs.existsSync(file)) throw new Error('Профіль уже існує — увійдіть');
+  const rec = createProfileRecord({ login: clean, password });
+  rec.passwordCipher = encryptSecret(password);
+  atomicWrite(file, JSON.stringify(rec, null, 2));
+  logLine('profile', 'create ' + rec.login);
+  return publicProfile(rec);
+});
+ipcMain.handle('profile:login', (_e, { login, password }) => {
+  const clean = sanitizeLogin(login);
+  const file = path.join(profileDir(clean), 'profile.json');
+  if (!fs.existsSync(file)) throw new Error('Профілю немає на цьому комп’ютері — створіть');
+  const rec = readJson(file);
+  if (!verifyPassword(rec, password)) throw new Error('Невірний пароль');
+  if (!rec.passwordCipher) { rec.passwordCipher = encryptSecret(password); atomicWrite(file, JSON.stringify(rec, null, 2)); }
+  logLine('profile', 'login ' + rec.login);
+  return publicProfile(rec);
+});
+ipcMain.handle('profile:autoLogin', (_e, login) => {
+  const clean = sanitizeLogin(login);
+  const file = path.join(profileDir(clean), 'profile.json');
+  if (!fs.existsSync(file)) throw new Error('Профіль не знайдено');
+  return publicProfile(readJson(file));
+});
+ipcMain.handle('session:get', () => {
+  try { const s = readJson(path.join(root(), 'session.json')); return s && s.login ? s : null; } catch (_) { return null; }
+});
+ipcMain.handle('session:clear', () => { try { fs.rmSync(path.join(root(), 'session.json'), { force: true }); } catch (_) {} return true; });
+
+// --- прогрес ---
+function loadProgress(login, courseId) {
+  const f = progressFile(login, courseId);
+  return fs.existsSync(f) ? readJson(f) : null;
+}
+function profileName(login) {
+  try { return readJson(path.join(profileDir(login), 'profile.json')); } catch (_) { return {}; }
+}
+ipcMain.handle('progress:get', (_e, { login, courseId }) => {
+  try { return loadProgress(login, courseId); } catch (_) { return null; }
+});
+ipcMain.handle('progress:saveTask', (_e, { login, courseId, task }) => {
+  const clean = sanitizeLogin(login);
+  if (!clean) throw new Error('Немає профілю');
+  if (!task || task.taskId == null) throw new Error('Немає задачі для збереження');
+  const file = progressFile(clean, courseId);
+  let doc = null;
+  if (fs.existsSync(file)) {
+    try { doc = readJson(file); } catch (e) {
+      logLine('progress', 'corrupt ' + file + ': ' + String(e && e.message || e));
+      throw new Error('Файл прогресу пошкоджений. Не перезаписую його, щоб не втратити дані — звернися до вчителя.');
+    }
+    try { validateProgress(doc, clean); } catch (e) {
+      logLine('progress', 'invalid ' + file + ': ' + String(e && e.message || e));
+      throw new Error('Файл прогресу некоректний. Не перезаписую його, щоб не втратити дані — звернися до вчителя.');
+    }
+  }
+  if (!doc) {
+    const rec = profileName(clean);
+    doc = emptyProgress({ login: clean, courseId, student: { studentId: rec.studentId, fullName: rec.fullName, groupId: rec.groupId } });
+  }
+  if (doc.courseId == null) doc.courseId = Number(courseId) || null;
+  const prev = (doc.tasks || []).find(t => t.taskId === task.taskId);
+  const submitted = (st) => st === 'done' || st === 'on_review';
+  const safeTask = prev && submitted(prev.status) && !submitted(task.status)
+    ? { ...task, status: prev.status }
+    : task;
+  const next = upsertTask(doc, safeTask);
+  atomicWrite(file, JSON.stringify(next, null, 2));
+  return true;
+});
+ipcMain.handle('progress:importDialog', async (_e, { login, courseId }) => {
+  const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'JSON прогресу', extensions: ['json'] }] });
+  if (r.canceled || !r.filePaths[0]) return null;
+  const imported = readJson(r.filePaths[0]);
+  validateProgress(imported, login);
+  const importedCid = imported.courseId != null ? Number(imported.courseId) : null;
+  if (importedCid != null && Number.isFinite(importedCid) && importedCid !== Number(courseId)) {
+    throw new Error('Це файл прогресу іншого курсу — імпорт скасовано.');
+  }
+  const file = progressFile(login, courseId);
+  const local = fs.existsSync(file) ? readJson(file) : null;
+  const merged = mergeProgress(local, imported);
+  if (!merged.courseId) merged.courseId = Number(courseId) || null;
+  atomicWrite(file, JSON.stringify(merged, null, 2));
+  return summarize(merged);
+});
+ipcMain.handle('progress:exportDialog', async (_e, { login, courseId }) => {
+  const file = progressFile(login, courseId);
+  if (!fs.existsSync(file)) throw new Error('Немає збереженого прогресу');
+  const r = await dialog.showSaveDialog(win, { defaultPath: 'progress-' + sanitizeLogin(login) + '-course-' + (Number(courseId) || 0) + '.json', filters: [{ name: 'JSON прогресу', extensions: ['json'] }] });
+  if (r.canceled || !r.filePath) return null;
+  fs.copyFileSync(file, r.filePath);
+  return r.filePath;
+});
+
+// --- синхронізація з платформою (лише читання) ---
+function classifySyncError(text) {
+  const t = String(text || ''); const low = t.toLowerCase();
+  if (/визначити studentid|ідентифікатор учня/.test(low)) return { kind: 'student_id', human: 'Вхід на платформу пройшов, але вона не дала ідентифікатор учня. Напиши вчителю і покажи технічні деталі нижче.' };
+  if (/urlerror|name or service not known|nodename|temporary failure|name resolution|timed out|timeout|connection refused|network is unreachable|econnreset|getaddrinfo|networkerror|failed to fetch/.test(low)) return { kind: 'network', human: 'Немає інтернету. Працюємо офлайн — усе, що ти зробив, лишиться на цьому комп’ютері.' };
+  if (/login\/student|login\/employee|login attempt|http 401|http 403|http 500|auth_error|internal_error|логін|парол/.test(low)) return { kind: 'auth', human: 'Не вдалося увійти на платформу. Перевір, чи комп’ютер має інтернет і чи правильні логін та пароль, і спробуй ще раз.' };
+  if (/парсер не знайдено|parser not found|синхронізація недоступна/.test(low)) return { kind: 'internal', human: 'Синхронізація недоступна в цій збірці програми. Напиши вчителю і покажи технічні деталі нижче.' };
+  return { kind: 'unknown', human: 'Синхронізація не вдалася. Технічні деталі нижче — їх можна показати вчителю.' };
+}
+function parserPath() {
+  return [path.join(process.resourcesPath || '', 'sync', 'parser.py'), path.join(__dirname, '..', 'resources', 'sync', 'parser.py')].find(p => fs.existsSync(p));
+}
+function spawnSyncParser(args, envExtra, timeoutMs, onStep, onChild) {
+  return new Promise((resolve) => {
+    const parser = parserPath();
+    if (!parser) return resolve({ ok: false, stdout: '', stderr: 'парсер не знайдено (sync/parser.py)' });
+    const child = spawn(pythonPath(), [parser, ...args], { env: { ...process.env, ...envExtra }, stdio: ['ignore', 'pipe', 'pipe'] });
+    if (onChild) { try { onChild(child); } catch (_) {} }
+    let out = '', err = '';
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch (_) {} }, timeoutMs);
+    const onChunk = (d, isErr) => {
+      const s = d.toString();
+      if (isErr) err = (err + s).slice(-8000); else out = (out + s).slice(-4000);
+      for (const line of s.split('\n')) {
+        const m = line.match(/^STEP:([a-z]+):(.*)$/);
+        if (m && onStep) { try { onStep(m[1], m[2].trim()); } catch (_) {} }
+      }
+    };
+    child.stdout.on('data', d => onChunk(d, false));
+    child.stderr.on('data', d => onChunk(d, true));
+    child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, stdout: out, stderr: String(e) }); });
+    child.on('close', (code) => { clearTimeout(timer); resolve({ ok: code === 0, stdout: out, stderr: err }); });
+  });
+}
+function writeSyncState(login, courseId, state) {
+  try { atomicWrite(syncStateFile(login, courseId), JSON.stringify(state, null, 2)); } catch (_) {}
+}
+function readSyncState(login, courseId) {
+  try { const f = syncStateFile(login, courseId); return fs.existsSync(f) ? readJson(f) : null; } catch (_) { return null; }
+}
+ipcMain.handle('sync:state', (_e, { login, courseId }) => readSyncState(login, courseId));
+
+const SYNC_STEPS = [
+  { id: 'login', label: 'Вхід на платформу' },
+  { id: 'progress', label: 'Отримання прогресу' },
+  { id: 'answers', label: 'Завантаження відповідей' },
+  { id: 'save', label: 'Збереження на комп’ютері' },
+];
+let syncInFlight = null;
+let activeSyncRun = null;
+ipcMain.handle('sync:cancel', () => {
+  const run = activeSyncRun;
+  if (!run) return false;
+  run.cancelled = true;
+  try { if (run.child) run.child.kill('SIGKILL'); } catch (_) {}
+  return true;
+});
+ipcMain.handle('sync:student', async (_e, { login, courseId }) => {
+  const clean = sanitizeLogin(login);
+  const rec = profileName(clean);
+  if (!rec || !rec.login) return { ok: false, kind: 'profile', human: 'Профіль не знайдено', tech: '' };
+  const pw = decryptSecret(rec);
+  if (!pw) {
+    return { ok: false, kind: 'auth', human: 'Немає збереженого способу входу для синхронізації. Вийди з профілю і увійди знову зі своїм паролем.', tech: 'passwordCipher відсутній' };
+  }
+  if (syncInFlight) { try { await syncInFlight; } catch (_) {} }
+  const cid = Number(courseId) || 0;
+  const started = Date.now();
+  const steps = SYNC_STEPS.map(s => ({ ...s, state: 'pending' }));
+  const emit = (percent) => send('sync:progress', { login: clean, courseId: cid, steps: steps.map(s => ({ ...s })), percent: Math.max(0, Math.min(100, Math.round(percent))) });
+  const order = ['login', 'progress', 'answers', 'save'];
+  let curIdx = 0;
+  const advance = (id, label) => {
+    if (label) { const st = steps.find(s => s.id === id); if (st) st.label = label; }
+    const idx = order.indexOf(id);
+    if (idx >= 0) {
+      for (let i = 0; i < idx; i++) if (steps[i].state !== 'done') steps[i].state = 'done';
+      if (steps[idx]) steps[idx].state = 'active';
+      curIdx = idx;
+      emit(((idx + 0.5) / order.length) * 100);
+    }
+  };
+  const fail = (human, tech, kind) => {
+    const st = steps[curIdx]; if (st && st.state === 'active') st.state = 'error';
+    emit(((curIdx) / order.length) * 100);
+    writeSyncState(clean, cid, { ok: false, error: human, tech: tech || '', kind: kind || 'unknown', at: new Date().toISOString() });
+    logLine('sync', 'fail kind=' + (kind || 'unknown') + ' ' + String(tech || '').slice(0, 400));
+    return { ok: false, kind: kind || 'unknown', human, tech: tech || '' };
+  };
+  emit(0); advance('login');
+  const run = { child: null, cancelled: false };
+  activeSyncRun = run;
+  const work = (async () => {
+    const outDir = path.join(ensureTempRoot(), 'sync-' + Date.now());
+    fs.mkdirSync(outDir, { recursive: true });
+    try {
+      if (run.cancelled) return { ok: false, cancelled: true };
+      const res = await spawnSyncParser(['sync', '--course', String(cid || 1508), '--out', outDir, '--no-content'], {
+        LOGIKA_STUDENT_LOGIN: rec.login,
+        LOGIKA_STUDENT_PASSWORD: pw,
+        ...(rec.studentId ? { LOGIKA_STUDENT_ID: String(rec.studentId) } : {}),
+      }, 3 * 60 * 1000, (sid, label) => advance(sid, label), (child) => { run.child = child; });
+      if (run.cancelled) { logLine('sync', 'cancel course=' + cid); return { ok: false, cancelled: true }; }
+      if (!res.ok) {
+        const all = String(res.stderr || '') + '\n' + String(res.stdout || '');
+        const rel = all.split('\n').filter(l => /login attempt|login csrf|login roles|RuntimeError|SYNC OK|WARN|progress via|login\/student|control/.test(l)).map(l => l.trim().replace(/^STEP:[a-z]+:/, '')).filter(Boolean);
+        const tech = (rel.length ? rel.slice(-6).join(' | ') : String(res.stderr || res.stdout || '').trim().slice(-900)).slice(0, 900);
+        const c = classifySyncError(tech + ' ' + all);
+        return fail(c.human, tech, c.kind);
+      }
+      advance('progress');
+      // зливаємо прогрес
+      let merged = null, summary = null, progressMerged = false;
+      const sdir = path.join(outDir, 'progress', 'students');
+      if (fs.existsSync(sdir)) {
+        const files = fs.readdirSync(sdir).filter(f => f.endsWith('.json'));
+        const mine = files.find(f => sanitizeLogin(f.replace(/\.json$/, '')) === clean) || files[0];
+        if (mine) {
+          if (run.cancelled) return { ok: false, cancelled: true };
+          advance('save');
+          const imported = readJson(path.join(sdir, mine));
+          validateProgress(imported, clean);
+          const file = progressFile(clean, cid);
+          let local = null;
+          try { local = fs.existsSync(file) ? readJson(file) : null; } catch (_) { local = null; }
+          merged = mergeProgress(local, imported);
+          if (!merged.courseId) merged.courseId = cid || null;
+          atomicWrite(file, JSON.stringify(merged, null, 2));
+          progressMerged = true;
+          summary = summarize(merged);
+          // оновлюємо дані профілю
+          try {
+            if (merged.student && (merged.student.studentId || merged.student.fullName)) {
+              const changed = (merged.student.studentId && merged.student.studentId !== rec.studentId) || (merged.student.fullName && merged.student.fullName !== rec.fullName);
+              if (changed) {
+                if (merged.student.studentId) rec.studentId = merged.student.studentId;
+                if (merged.student.fullName) rec.fullName = merged.student.fullName;
+                if (merged.student.groupId) rec.groupId = merged.student.groupId;
+                atomicWrite(path.join(profileDir(clean), 'profile.json'), JSON.stringify(rec, null, 2));
+              }
+            }
+          } catch (_) {}
+        }
+      }
+      if (!progressMerged) {
+        if (run.cancelled) return { ok: false, cancelled: true };
+        return fail('Не вдалося отримати прогрес із платформи. Спробуй ще раз.', 'progress file missing in parser output', 'unknown');
+      }
+      for (const s of steps) s.state = 'done';
+      emit(100);
+      const state = { ok: true, at: new Date().toISOString(), summary: summary || null, durationMs: Date.now() - started };
+      writeSyncState(clean, cid, state);
+      logLine('sync', 'ok course=' + cid + ' ' + (summary ? 'done=' + summary.done + ' total=' + summary.total : 'no-progress'));
+      return { ok: true, summary, state };
+    } catch (e) {
+      return fail('Синхронізація не вдалася.', String(e && e.message || e), 'unknown');
+    } finally {
+      try { fs.rmSync(outDir, { recursive: true, force: true }); } catch (_) {}
+    }
+  })();
+  syncInFlight = work;
+  try { return await work; } finally {
+    syncInFlight = null;
+    if (activeSyncRun === run) activeSyncRun = null;
+  }
+});
+
+// --- запуск коду ---
+function courseAssetMap(courseId) {
+  const key = String(Number(courseId));
+  if (courseAssetMaps.has(key)) return courseAssetMaps.get(key);
+  const byName = new Map();
+  try {
+    const dir = courseDir(courseId);
+    if (dir) for (const base of ['assets', 'materials']) {
+      const p = path.join(dir, base);
+      if (!fs.existsSync(p)) continue;
+      for (const rel of fs.readdirSync(p, { recursive: true })) {
+        const full = path.join(p, rel);
+        try { if (fs.statSync(full).isFile()) byName.set(path.basename(rel).toLowerCase(), full); } catch (_) {}
+      }
+    }
+  } catch (_) {}
+  courseAssetMaps.set(key, byName);
+  return byName;
+}
+function assetsForCode(code, courseId) {
+  const assets = [];
+  try {
+    const byName = courseAssetMap(courseId);
+    const refs = String(code).match(/["'][^"']+\.(png|jpe?g|gif|bmp|webp|ogg|wav|mp3)["']/gi) || [];
+    for (const q of refs) { const name = path.basename(q.slice(1, -1)).toLowerCase(); if (byName.has(name)) assets.push({ from: byName.get(name) }); }
+  } catch (_) {}
+  return assets;
+}
+function assetsForProject(login) {
+  const out = [];
+  try {
+    if (!sanitizeLogin(login)) return out;
+    const d = projectDir(login);
+    if (fs.existsSync(d)) for (const n of fs.readdirSync(d)) { const f = path.join(d, n); if (fs.statSync(f).isFile()) out.push({ from: f, to: n }); }
+  } catch (_) {}
+  return out;
+}
+function addProjectFiles(login, paths) {
+  const added = [];
+  try {
+    const d = projectDir(login); fs.mkdirSync(d, { recursive: true });
+    for (const src of paths || []) { try { const name = path.basename(String(src || '')); if (!name) continue; fs.copyFileSync(String(src), path.join(d, name)); added.push(name); } catch (_) {} }
+  } catch (_) {}
+  return added;
+}
+ipcMain.handle('runner:start', (_e, { code, taskId, login, courseId }) => {
+  if (activeSession) {
+    try { activeSession.onData(() => {}); } catch (_) {}
+    try { activeSession.stop(); } catch (_) {}
+    activeSession = null;
+  }
+  const session = createSession({ pythonPath: pythonPath(), tmpDir: ensureTempRoot() });
+  activeSession = session;
+  session.onData((ev) => {
+    if (activeSession !== session) return;
+    send('runner:output', ev);
+    if (ev.type === 'exit') activeSession = null;
+  });
+  session.start(String(code || ''), [...assetsForCode(code || '', courseId), ...assetsForProject(login)]);
+  return { started: true };
+});
+ipcMain.handle('runner:stdin', (_e, { line }) => { if (activeSession) activeSession.write(line || ''); return true; });
+ipcMain.handle('runner:stop', () => { if (activeSession) activeSession.stop(); return true; });
+ipcMain.handle('runner:run', async (_e, { code, stdin, timeoutMs, taskId, login, courseId }) => runCode({
+  code, stdin: stdin || '', pythonPath: pythonPath(),
+  assets: [...assetsForCode(code || '', courseId), ...assetsForProject(login)],
+  timeoutMs: Math.min(Math.max(Number(timeoutMs) || 5000, 1000), 15000),
+  tmpDir: ensureTempRoot(),
+}));
+ipcMain.handle('shell:openExternal', (_e, url) => { try { if (/^https?:\/\//i.test(String(url || ''))) shell.openExternal(String(url)); } catch (_) {} return true; });
+ipcMain.handle('project:list', (_e, { login }) => {
+  try {
+    if (!sanitizeLogin(login)) return [];
+    const d = projectDir(login);
+    if (!fs.existsSync(d)) return [];
+    return fs.readdirSync(d, { withFileTypes: true }).filter(x => x.isFile()).map(x => ({ name: x.name, size: fs.statSync(path.join(d, x.name)).size })).sort((a, b) => a.name.localeCompare(b.name));
+  } catch (_) { return []; }
+});
+ipcMain.handle('project:addDialog', async (_e, { login }) => {
+  if (!sanitizeLogin(login)) return [];
+  const r = await dialog.showOpenDialog(win, { properties: ['openFile', 'multiSelections'], filters: [{ name: 'Картинки', extensions: ['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp'] }, { name: 'Усі файли', extensions: ['*'] }] });
+  if (r.canceled || !r.filePaths.length) return [];
+  return addProjectFiles(login, r.filePaths);
+});
+ipcMain.handle('project:remove', (_e, { login, name }) => { try { if (!sanitizeLogin(login)) return false; const p = path.join(projectDir(login), path.basename(String(name || ''))); if (fs.existsSync(p)) fs.unlinkSync(p); return true; } catch (_) { return false; } });
+ipcMain.handle('project:addData', (_e, { login, name, base64 }) => {
+  try { if (!sanitizeLogin(login)) return []; const safe = path.basename(String(name || 'картинка.png')); if (!safe || !base64) return []; const d = projectDir(login); fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, safe), Buffer.from(String(base64), 'base64')); return [safe]; } catch (_) { return []; }
+});
+
+// --- вікно / життєвий цикл ---
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1280, height: 860, minWidth: 960, minHeight: 640, title: 'Logika Offline', backgroundColor: '#f6f2fd',
+    icon: path.join(__dirname, '..', 'build', 'icon.png'),
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  Menu.setApplicationMenu(null);
+  win.setMenuBarVisibility(false);
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devUrl) win.loadURL(devUrl);
+  else win.loadFile(path.join(__dirname, '..', 'dist', 'renderer', 'index.html'));
+  // Відкривати одразу розгорнутим на весь екран (не fullscreen — зі звичайною рамкою/таскбаром).
+  win.once('ready-to-show', () => { try { win.maximize(); win.show(); } catch (_) {} });
+  // Закриття хрестиком: спершу даємо renderer'у зберегти відкладений код, потім виходимо.
+  win.on('close', (e) => {
+    if (quitting) return;
+    e.preventDefault();
+    requestQuitFlush();
+  });
+  win.on('closed', () => { win = null; });
+}
+
+// --- автооновлення через GitHub Releases ---
+let updateState = { phase: 'idle', version: BUILD_VERSION };
+let updateActive = null;
+let quitReadyListener = null;
+let quitTimer = null;
+function emitUpdate(patch) {
+  updateState = { ...updateState, ...patch };
+  send('update:state', updateState);
+}
+function cleanupUpdateDir(dir) { try { if (dir) fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {} }
+async function checkUpdateOnStart() {
+  if (!app.isPackaged || process.env.LOGIKA_NO_UPDATE) { emitUpdate({ phase: 'idle' }); return; }
+  const ctx = { aborted: false, controller: new AbortController(), delayTimer: null, delayResolve: null, tmpRoot: null };
+  updateActive = ctx;
+  try {
+    emitUpdate({ phase: 'checking' });
+    const res = await updater.checkForUpdate({ current: BUILD_VERSION, platform: process.platform, arch: process.arch });
+    if (ctx.aborted) return;
+    if (!res.available) { emitUpdate({ phase: 'idle', latest: res.latest }); return; }
+    logLine('update', 'available ' + res.latest + ' (current ' + BUILD_VERSION + ')');
+    emitUpdate({ phase: 'downloading', latest: res.latest, percent: 0 });
+    const tmpRoot = path.join(ensureTempRoot(), 'update-' + res.version);
+    ctx.tmpRoot = tmpRoot;
+    cleanupUpdateDir(tmpRoot);
+    const { newDir } = await updater.downloadUpdate(res.asset, tmpRoot, (p) => { if (!ctx.aborted) emitUpdate({ phase: 'downloading', latest: res.latest, percent: Math.min(99, p.percent || 0) }); }, ctx.controller.signal);
+    if (ctx.aborted) { cleanupUpdateDir(tmpRoot); return; }
+    pendingUpdate = { tmpRoot, newDir, appDir: path.dirname(process.execPath), exePath: process.execPath };
+    emitUpdate({ phase: 'installing', latest: res.latest, percent: 100 });
+    await new Promise((resolve) => {
+      ctx.delayResolve = resolve;
+      ctx.delayTimer = setTimeout(resolve, 600);
+    });
+    if (ctx.aborted) { pendingUpdate = null; cleanupUpdateDir(tmpRoot); emitUpdate({ phase: 'idle' }); return; }
+    app.quit();
+  } catch (e) {
+    if (ctx.aborted) logLine('update', 'postponed by user');
+    else { logLine('update', 'check/download failed: ' + String(e && e.message || e).slice(0, 300)); emitUpdate({ phase: 'idle' }); }
+    if (pendingUpdate && pendingUpdate.tmpRoot === ctx.tmpRoot) { pendingUpdate = null; cleanupUpdateDir(ctx.tmpRoot); }
+  } finally {
+    if (updateActive === ctx) updateActive = null;
+  }
+}
+ipcMain.handle('update:state', () => updateState);
+ipcMain.handle('update:postpone', () => {
+  if (quitting) return false;
+  const ctx = updateActive;
+  if (ctx) {
+    ctx.aborted = true;
+    try { ctx.controller.abort(); } catch (_) {}
+    if (ctx.delayTimer) { clearTimeout(ctx.delayTimer); ctx.delayTimer = null; }
+    if (ctx.delayResolve) { const r = ctx.delayResolve; ctx.delayResolve = null; r(); }
+  }
+  if (pendingUpdate) {
+    const dir = pendingUpdate.tmpRoot;
+    pendingUpdate = null;
+    cleanupUpdateDir(dir);
+  }
+  emitUpdate({ phase: 'idle' });
+  return true;
+});
+
+function stopActiveSessionForQuit() {
+  if (!activeSession) return;
+  try { activeSession.onData(() => {}); } catch (_) {}
+  try { activeSession.stop(); } catch (_) {}
+  activeSession = null;
+}
+function finishQuit() {
+  if (quitting) return;
+  quitting = true;
+  if (quitTimer) { clearTimeout(quitTimer); quitTimer = null; }
+  if (quitReadyListener) { try { ipcMain.removeListener('app:quitReady', quitReadyListener); } catch (_) {} quitReadyListener = null; }
+  try { app.quit(); } catch (_) {}
+}
+function requestQuitFlush() {
+  if (quitting) return;
+  if (quitFlushPending) return;
+  quitFlushPending = true;
+  stopActiveSessionForQuit();
+  send('app:before-quit');
+  quitReadyListener = () => finishQuit();
+  ipcMain.once('app:quitReady', quitReadyListener);
+  quitTimer = setTimeout(finishQuit, 2500);
+}
+app.on('before-quit', (e) => {
+  if (quitting) return;
+  e.preventDefault();
+  requestQuitFlush();
+});
+app.on('will-quit', () => {
+  stopActiveSessionForQuit();
+  if (pendingUpdate) {
+    try {
+      logLine('update', 'applying ' + pendingUpdate.newDir);
+      updater.launchApply({ tmpDir: pendingUpdate.tmpRoot, newDir: pendingUpdate.newDir, appDir: pendingUpdate.appDir, exePath: pendingUpdate.exePath });
+    } catch (e) { logLine('update', 'apply failed: ' + String(e && e.message || e)); }
+  }
+});
+ipcMain.handle('app:quitReady', () => { try { ipcMain.emit('app:quitReady'); } catch (_) {} return true; });
+ipcMain.handle('app:info', () => ({ version: BUILD_VERSION, packaged: app.isPackaged, platform: process.platform, userData: root() }));
+
+// --- single instance ---
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
+  });
+  app.whenReady().then(() => {
+    // прибираємо покинуті тимчасові теки попередніх сесій (root/TEMP)
+    try {
+      const tmpBase = tempRoot();
+      if (fs.existsSync(tmpBase)) for (const n of fs.readdirSync(tmpBase)) { try { fs.rmSync(path.join(tmpBase, n), { recursive: true, force: true }); } catch (_) {} }
+    } catch (_) {}
+    createWindow();
+    setTimeout(checkUpdateOnStart, 2500);
+    win.webContents.once('did-finish-load', () => send('update:state', updateState));
+  });
+  app.on('window-all-closed', () => { if (!quitting && !pendingUpdate) app.quit(); });
+}
