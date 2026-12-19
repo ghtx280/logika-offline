@@ -949,9 +949,17 @@ function finishQuit() {
   quitting = true;
   if (quitTimer) { clearTimeout(quitTimer); quitTimer = null; }
   if (quitReadyListener) { try { ipcMain.removeListener('app:quitReady', quitReadyListener); } catch (_) {} quitReadyListener = null; }
+  // Якщо є оновлення для застосування — запускаємо apply напряму (не покладаємось на
+  // will-quit: якщо Electron не дійде до виходу, apply все одно стартує), потім
+  // примусово завершуємо процес.
+  if (pendingUpdate) {
+    try { logLine('update', 'finishQuit: direct apply ' + pendingUpdate.newDir); } catch (_) {}
+    try { startApply(); } catch (e) { try { logLine('update', 'apply failed: ' + String(e && e.message || e)); } catch (_) {} }
+    pendingUpdate = null;
+    setTimeout(() => { try { process.exit(0); } catch (_) {} }, 300);
+    return;
+  }
   try { app.quit(); } catch (_) {}
-  // Якщо Electron не вийшов за 1.5 с (вікно/процес застрягли) — виходимо примусово,
-  // щоб will-quit все одно запустив apply-оновлення.
   setTimeout(() => { try { app.exit(0); } catch (_) {} }, 1500);
 }
 function requestQuitFlush() {
@@ -969,33 +977,37 @@ app.on('before-quit', (e) => {
   e.preventDefault();
   requestQuitFlush();
 });
+function startApply() {
+  {
+        logLine('update', 'applying ' + pendingUpdate.newDir);
+      logLine('update', 'will-quit reached, pendingUpdate tmp=' + pendingUpdate.tmpRoot + ' new=' + pendingUpdate.newDir + ' platform=' + process.platform);
+        const appDir = pendingUpdate.appDir;
+        let runtimeExe = process.execPath;
+        let runAsNode = true;
+        // За замовчуванням запускаємо apply через той самий exe (перевірено: працює).
+        // Окрема копія runtime вмикається лише з LOGIKA_APPLY_RUNTIME=1 (експериментально).
+        // Запускаємо apply з окремої копії Electron/Node у logika-offline-TEMP, щоб exe
+        // у папці програми не був відкритим і його можна було замінити (Windows EBUSY).
+        if (process.env.LOGIKA_APPLY_RUNTIME === '1') try {
+          const rtDir = path.join(ensureTempRoot(), 'runtime');
+          const rtName = process.platform === 'win32' ? 'LogikaOffline-runtime.exe' : 'logika-offline-runtime';
+          const rtExe = path.join(rtDir, rtName);
+          fs.mkdirSync(rtDir, { recursive: true });
+          if (!fs.existsSync(rtExe) || fs.statSync(rtExe).size !== fs.statSync(process.execPath).size) {
+            fs.rmSync(rtExe, { force: true });
+            fs.copyFileSync(process.execPath, rtExe);
+            if (process.platform !== 'win32') fs.chmodSync(rtExe, 0o755);
+          }
+          runtimeExe = rtExe;
+        } catch (rtErr) { logLine('update', 'runtime copy failed (fallback execPath): ' + String(rtErr && rtErr.message || rtErr).slice(0, 200)); }
+        updater.launchApply({ tmpDir: pendingUpdate.tmpRoot, newDir: pendingUpdate.newDir, deletedFiles: pendingUpdate.deletedFiles || [], appDir, exePath: pendingUpdate.exePath, guardFile: updateGuardFile(), fromVersion: String(BUILD_VERSION), toVersion: String(pendingUpdate.toVersion || ''), runtimeExe, runAsNode });
+  }
+}
 app.on('will-quit', () => {
   stopActiveSessionForQuit();
   if (pendingUpdate) {
-    try {
-      logLine('update', 'applying ' + pendingUpdate.newDir);
-    logLine('update', 'will-quit reached, pendingUpdate tmp=' + pendingUpdate.tmpRoot + ' new=' + pendingUpdate.newDir + ' platform=' + process.platform);
-      const appDir = pendingUpdate.appDir;
-      let runtimeExe = process.execPath;
-      let runAsNode = true;
-      // За замовчуванням запускаємо apply через той самий exe (перевірено: працює).
-      // Окрема копія runtime вмикається лише з LOGIKA_APPLY_RUNTIME=1 (експериментально).
-      // Запускаємо apply з окремої копії Electron/Node у logika-offline-TEMP, щоб exe
-      // у папці програми не був відкритим і його можна було замінити (Windows EBUSY).
-      if (process.env.LOGIKA_APPLY_RUNTIME === '1') try {
-        const rtDir = path.join(ensureTempRoot(), 'runtime');
-        const rtName = process.platform === 'win32' ? 'LogikaOffline-runtime.exe' : 'logika-offline-runtime';
-        const rtExe = path.join(rtDir, rtName);
-        fs.mkdirSync(rtDir, { recursive: true });
-        if (!fs.existsSync(rtExe) || fs.statSync(rtExe).size !== fs.statSync(process.execPath).size) {
-          fs.rmSync(rtExe, { force: true });
-          fs.copyFileSync(process.execPath, rtExe);
-          if (process.platform !== 'win32') fs.chmodSync(rtExe, 0o755);
-        }
-        runtimeExe = rtExe;
-      } catch (rtErr) { logLine('update', 'runtime copy failed (fallback execPath): ' + String(rtErr && rtErr.message || rtErr).slice(0, 200)); }
-      updater.launchApply({ tmpDir: pendingUpdate.tmpRoot, newDir: pendingUpdate.newDir, deletedFiles: pendingUpdate.deletedFiles || [], appDir, exePath: pendingUpdate.exePath, guardFile: updateGuardFile(), fromVersion: String(BUILD_VERSION), toVersion: String(pendingUpdate.toVersion || ''), runtimeExe, runAsNode });
-    } catch (e) { logLine('update', 'apply failed: ' + String(e && e.message || e)); }
+    try { startApply(); } catch (e) { logLine('update', 'apply failed: ' + String(e && e.message || e)); }
+    pendingUpdate = null;
   }
 });
 ipcMain.handle('app:quitReady', () => { try { ipcMain.emit('app:quitReady'); } catch (_) {} return true; });
