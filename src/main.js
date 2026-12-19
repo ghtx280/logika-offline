@@ -882,6 +882,15 @@ async function checkUpdateOnStart() {
     writeUpdateGuard({ state: 'applying', fromVersion: String(BUILD_VERSION), toVersion: String(res.version), at: Date.now() });
     logLine('update', 'оновлення готове, перезапуск для застосування ' + res.latest);
     logLine('update', 'виклик app.quit() для застосування оновлення');
+    // Якщо Electron не зможе вийти штатно (вікно/процес застрягли) — через 4 с
+    // запускаємо apply напряму і примусово завершуємо процес.
+    setTimeout(() => {
+      if (!pendingUpdate) return;
+      logLine('update', 'fallback: прямий запуск apply через 4 с');
+      try { startApply(); } catch (e) { logLine('update', 'apply failed: ' + String(e && e.message || e)); }
+      pendingUpdate = null;
+      setTimeout(() => { try { process.exit(0); } catch (_) {} }, 500);
+    }, 4000);
     app.quit();
   } catch (e) {
     if (ctx.aborted) {
