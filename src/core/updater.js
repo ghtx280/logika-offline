@@ -343,6 +343,7 @@ function launchApply({ tmpDir, newDir, appDir, exePath, deletedFiles = [], platf
   };
   fs.writeFileSync(cfgFile, JSON.stringify(cfg), 'utf8');
   try { fs.writeFileSync(path.join(tmpDir, 'apply.lock'), JSON.stringify({ pid: cfg.pid, at: Date.now(), toVersion: cfg.toVersion })); } catch (_) {}
+  try { fs.appendFileSync(path.join(tmpDir, 'update-apply.log'), new Date().toISOString() + ' launchApply runtime=' + (runtimeExe || process.execPath) + ' script=' + script + ' cfg=' + cfgFile + ' runAsNode=' + runAsNode + '\n'); } catch (_) {}
   const opts = { detached: true, stdio: 'ignore', env: Object.assign({}, process.env) };
   if (runAsNode) opts.env.ELECTRON_RUN_AS_NODE = '1';
   if (platform === 'win32') opts.windowsHide = true;

@@ -897,11 +897,14 @@ async function checkUpdateOnStart() {
 }
 ipcMain.handle('update:state', () => updateState);
 ipcMain.handle('update:retry', () => {
-  // Ручна кнопка «Повторити перевірку»: скидаємо guard-зупинку (один раз) і
-  // запускаємо перевірку заново, навіть якщо попередня спроба ще висіла.
+  // Ручна кнопка «Повторити перевірку»: ніколи не блокує — скидає guard-зупинку
+  // (manual), прибирає «завислий» updateActive і стартує перевірку заново.
   updateGuardLoop = { ...(updateGuardLoop || {}), manual: true };
-  if (updateActive) { try { updateActive.controller.abort(); } catch (_) {} updateActive = null; }
-  checkUpdateOnStart();
+  try { if (updateActive && updateActive.controller) updateActive.controller.abort(); } catch (_) {}
+  updateActive = null;
+  const keepPhase = updateState && updateState.phase;
+  if (!keepPhase || keepPhase === 'error') emitUpdate({ phase: 'checking', log: 'Перевіряємо оновлення…' });
+  setTimeout(() => { try { checkUpdateOnStart(); } catch (e) { logLine('update', 'retry failed: ' + String(e && e.message || e)); } }, 0);
   return true;
 });
 ipcMain.handle('update:postpone', () => {
@@ -959,9 +962,11 @@ app.on('will-quit', () => {
       const appDir = pendingUpdate.appDir;
       let runtimeExe = process.execPath;
       let runAsNode = true;
+      // За замовчуванням запускаємо apply через той самий exe (перевірено: працює).
+      // Окрема копія runtime вмикається лише з LOGIKA_APPLY_RUNTIME=1 (експериментально).
       // Запускаємо apply з окремої копії Electron/Node у logika-offline-TEMP, щоб exe
       // у папці програми не був відкритим і його можна було замінити (Windows EBUSY).
-      try {
+      if (process.env.LOGIKA_APPLY_RUNTIME === '1') try {
         const rtDir = path.join(ensureTempRoot(), 'runtime');
         const rtName = process.platform === 'win32' ? 'LogikaOffline-runtime.exe' : 'logika-offline-runtime';
         const rtExe = path.join(rtDir, rtName);
