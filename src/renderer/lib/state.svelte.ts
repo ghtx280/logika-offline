@@ -39,7 +39,11 @@ export const app = $state({
   taskMsg: '',
   saveState: 'idle' as 'idle' | 'saving' | 'flash' | 'fade' | 'error',
   saveError: '',
-  update: { phase: 'idle' } as UpdateState,
+  // 'boot' — до першої відповіді main-процесу про стан оновлення: головний UI не рендериться, показується сплеш.
+  update: { phase: 'boot' } as UpdateState,
+  // Стартова діагностика (курси/профілі/цілісність) — рахується в main паралельно
+  // зі сплешем і оновленням; UI показує її статус на сплеші.
+  startup: { ready: false, coursesChecked: 0, coursesBroken: [] as { courseId: string; problem: string }[], coursesHealed: 0, profilesChecked: 0, profilesBroken: [] as { login: string; problem: string }[] },
   projectFiles: [] as { name: string; size: number }[],
   running: false,
   pendingCourse: null as CourseMeta | null,

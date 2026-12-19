@@ -1,6 +1,6 @@
 {
   "name": "logika-offline",
-  "version": "0.0.2612191306",
+  "version": "0.0.2612191836",
   "private": true,
   "description": "Logika Offline — портативний переглядач офлайн-курсів Logika",
   "author": "Logika",
@@ -50,13 +50,6 @@
     ],
     "extraResources": [
       {
-        "from": "resources/python",
-        "to": "python",
-        "filter": [
-          "**/*"
-        ]
-      },
-      {
         "from": "resources/sync",
         "to": "sync",
         "filter": [
@@ -68,9 +61,27 @@
       "target": [
         "zip"
       ],
-      "icon": "build/icon.ico"
+      "icon": "build/icon.ico",
+      "extraResources": [
+        {
+          "from": "resources/python/win32-x64",
+          "to": "python/win32-x64",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ]
     },
     "linux": {
+      "extraResources": [
+        {
+          "from": "resources/python/linux-x64",
+          "to": "python/linux-x64",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ],
       "executableName": "logika-offline",
       "maintainer": "Logika <support@logika.invalid>",
       "category": "Education",

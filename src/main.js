@@ -11,6 +11,7 @@ const { findPython, runCode, createSession } = require('./core/runner');
 const { importCourseZip } = require('./core/courses');
 const { saveEssayFile, readEssayFile, deleteEssayFile } = require('./core/essayFiles');
 const updater = require('./core/updater');
+const courseIntegrity = require('./core/courseIntegrity');
 const { BUILD_VERSION } = require('./version');
 
 // Уся папка даних — поруч у AppData під іменем репозиторію: %APPDATA%/logika-offline (Win) або ~/.config/logika-offline (Linux).
@@ -104,7 +105,13 @@ function logLine(cat, msg) {
     console.log(line.trim());
   } catch (_) {}
 }
-function send(channel, payload) { try { if (win && !win.isDestroyed()) win.webContents.send(channel, payload); } catch (_) {} }
+// Запам'ятовуємо останній стан оновлення: якщо подія прийшла ДО did-finish-load,
+// рендерер отримає актуальний знімок при завантаженні (не лише початковий 'boot').
+let lastUpdateSent = null;
+function send(channel, payload) {
+  if (channel === 'update:state') lastUpdateSent = payload;
+  try { if (win && !win.isDestroyed()) win.webContents.send(channel, payload); } catch (_) {}
+}
 
 ipcMain.handle('log:write', (_e, { level, msg }) => { logLine('renderer-' + (level || 'info'), msg); return true; });
 ipcMain.handle('logs:open', async () => { fs.mkdirSync(path.dirname(logFile()), { recursive: true }); if (!fs.existsSync(logFile())) fs.writeFileSync(logFile(), ''); await shell.openPath(path.dirname(logFile())); return true; });
@@ -184,7 +191,7 @@ function listCoursesSync() {
   out.sort((a, b) => String(a.courseName).localeCompare(String(b.courseName), 'uk'));
   return out;
 }
-ipcMain.handle('courses:list', () => listCoursesSync());
+ipcMain.handle('courses:list', () => { const out = listCoursesSync(); try { startupState.courses = out; } catch (_) {} return out; });
 ipcMain.handle('courses:get', (_e, { courseId }) => {
   const dir = courseDir(courseId);
   if (!dir) return null;
@@ -292,7 +299,7 @@ function listProfilesSync() {
   } catch (_) {}
   return out.sort((a, b) => String(a.login).localeCompare(String(b.login)));
 }
-ipcMain.handle('profiles:list', () => listProfilesSync());
+ipcMain.handle('profiles:list', () => { const out = listProfilesSync(); try { startupState.profiles = out; } catch (_) {} return out; });
 function publicProfile(rec) {
   return { login: rec.login, studentId: rec.studentId || null, fullName: rec.fullName || '', groupId: rec.groupId || null };
 }
@@ -654,6 +661,7 @@ ipcMain.handle('project:addData', (_e, { login, name, base64 }) => {
 function createWindow() {
   win = new BrowserWindow({
     width: 1280, height: 860, minWidth: 960, minHeight: 640, title: 'Logika Offline', backgroundColor: '#f6f2fd',
+    show: false,
     icon: path.join(__dirname, '..', 'build', 'icon.png'),
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
@@ -663,6 +671,7 @@ function createWindow() {
   if (devUrl) win.loadURL(devUrl);
   else win.loadFile(path.join(__dirname, '..', 'dist', 'renderer', 'index.html'));
   // Відкривати одразу розгорнутим на весь екран (не fullscreen — зі звичайною рамкою/таскбаром).
+  // Показуємо вікно лише після першого пейнта рендерера (перший кадр — сплеш-екран).
   win.once('ready-to-show', () => { try { win.maximize(); win.show(); } catch (_) {} });
   // Закриття хрестиком: спершу даємо renderer'у зберегти відкладений код, потім виходимо.
   win.on('close', (e) => {
@@ -674,46 +683,138 @@ function createWindow() {
 }
 
 // --- автооновлення через GitHub Releases ---
-let updateState = { phase: 'idle', version: BUILD_VERSION };
+// Стан за замовчуванням — 'boot': рендерер гейтить головний UI сплеш-екраном,
+// поки не прийде перший update:state (або поки не спрацює загальний бюджет).
+let updateState = { phase: 'boot', version: BUILD_VERSION };
 let updateActive = null;
 let quitReadyListener = null;
 let quitTimer = null;
+// Бюджет стартового аналізу — обмежує лише ЕТАП ПЕРЕВІРКИ (до відповіді GitHub
+// Releases: чи є оновлення). Якщо оновлення знайдено і пішло завантаження
+// (дельта-патч типово ~1.5 МБ, повний архів ~190 МБ), бюджет більше не ріже
+// процес: сплеш чекає завершення, його можна відкласти кнопкою, а downloadFile
+// має власний таймаут без прогресу 120 с. Так повільний Wi-Fi не зриває
+// оновлення на півдорозі, але «зависла» перевірка не тримає сплеш вічно.
+const UPDATE_START_BUDGET_MS = 11000;
 function emitUpdate(patch) {
   updateState = { ...updateState, ...patch };
   send('update:state', updateState);
 }
 function cleanupUpdateDir(dir) { try { if (dir) fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {} }
+function updateErrorText(e) { return String(e && e.message || e).slice(0, 300); }
 async function checkUpdateOnStart() {
-  if (!app.isPackaged || process.env.LOGIKA_NO_UPDATE) { emitUpdate({ phase: 'idle' }); return; }
+  if (!app.isPackaged || process.env.LOGIKA_NO_UPDATE) {
+    logLine('update', 'перевірка вимкнено (' + (!app.isPackaged ? 'dev' : 'LOGIKA_NO_UPDATE') + ')');
+    emitUpdate({ phase: 'idle' });
+    return;
+  }
   if (updateActive) return;
-  const ctx = { aborted: false, controller: new AbortController(), delayTimer: null, delayResolve: null, tmpRoot: null };
+  const ctx = { aborted: false, postponed: false, budgetExpired: false, controller: new AbortController(), delayTimer: null, delayResolve: null, budgetTimer: null, tmpRoot: null };
   updateActive = ctx;
+  const onBudgetExpired = () => {
+    if (ctx.aborted) return;
+    ctx.budgetExpired = true;
+    ctx.aborted = true;
+    logLine('update', 'стартовий бюджет ' + Math.round(UPDATE_START_BUDGET_MS / 1000) + ' с вичерпано — відкриваємо застосунок офлайн');
+    try { ctx.controller.abort(); } catch (_) {}
+    if (ctx.delayTimer) { clearTimeout(ctx.delayTimer); ctx.delayTimer = null; }
+    if (ctx.delayResolve) { const r = ctx.delayResolve; ctx.delayResolve = null; r(); }
+    if (pendingUpdate && pendingUpdate.tmpRoot === ctx.tmpRoot) { pendingUpdate = null; cleanupUpdateDir(ctx.tmpRoot); }
+    if (updateActive === ctx) updateActive = null;
+    ctx.budgetTimer = null;
+    emitUpdate({ phase: 'idle' });
+  };
+  ctx.budgetTimer = setTimeout(onBudgetExpired, UPDATE_START_BUDGET_MS);
   try {
     emitUpdate({ phase: 'checking' });
-    const res = await updater.checkForUpdate({ current: BUILD_VERSION, platform: process.platform, arch: process.arch });
+    logLine('update', 'старт перевірки: поточна ' + BUILD_VERSION + ', ' + process.platform + '-' + process.arch);
+    let res = null;
+    try {
+      res = await updater.checkForUpdate({ current: BUILD_VERSION, platform: process.platform, arch: process.arch });
+    } catch (ce) {
+      if (ctx.aborted) return;
+      // Мережа впала під час перевірки: пробуємо ще раз один раз, якщо залишився бюджет.
+      logLine('update', 'перевірка не вдалася (' + updateErrorText(ce) + ') — повтор');
+      await new Promise((r) => setTimeout(r, 600));
+      if (ctx.aborted) return;
+      res = await updater.checkForUpdate({ current: BUILD_VERSION, platform: process.platform, arch: process.arch });
+    }
     if (ctx.aborted) return;
-    if (!res.available) { emitUpdate({ phase: 'idle', latest: res.latest }); return; }
-    logLine('update', 'available ' + res.latest + ' (current ' + BUILD_VERSION + ')');
-    emitUpdate({ phase: 'downloading', latest: res.latest, percent: 0 });
+    if (!res.available) {
+      logLine('update', 'оновлень немає (останній реліз ' + (res.latest || '—') + ')');
+      emitUpdate({ phase: 'idle', latest: res.latest });
+      return;
+    }
+    logLine('update', 'available ' + res.latest + ' (current ' + BUILD_VERSION + ')' + (res.patch ? ' [дельта-патч]' : ' [повний архів]'));
+    // Перевірку завершено — бюджет старту більше не потрібен: завантаження
+    // оновлення не обриваємо по таймеру (лише кнопкою «Відкласти»).
+    if (ctx.budgetTimer) { clearTimeout(ctx.budgetTimer); ctx.budgetTimer = null; }
+    emitUpdate({ phase: 'downloading', latest: res.latest, percent: 0, stage: 'download' });
     const tmpRoot = path.join(ensureTempRoot(), 'update-' + res.version);
     ctx.tmpRoot = tmpRoot;
     cleanupUpdateDir(tmpRoot);
-    const { newDir } = await updater.downloadUpdate(res.asset, tmpRoot, (p) => { if (!ctx.aborted) emitUpdate({ phase: 'downloading', latest: res.latest, stage: p.stage || 'download', percent: Math.min(99, p.percent || 0) }); }, ctx.controller.signal);
+    const onProgress = (p) => { if (!ctx.aborted) emitUpdate({ phase: 'downloading', latest: res.latest, stage: p.stage || 'download', percent: Math.min(99, p.percent || 0) }); };
+    const appDir = path.dirname(process.execPath);
+    let result = null;
+    if (res.patch) {
+      try {
+        result = await updater.downloadPatchUpdate(res.patch, { fromVersion: res.currentVersion, toVersion: res.version, platform: process.platform, arch: process.arch, appDir }, tmpRoot, onProgress, ctx.controller.signal);
+        logLine('update', 'дельта-патч готовий: ' + res.currentVersion + ' -> ' + res.version);
+      } catch (pe) {
+        if (ctx.aborted) throw pe;
+        logLine('update', 'дельта-патч не вдався, повне завантаження: ' + updateErrorText(pe));
+        cleanupUpdateDir(tmpRoot);
+        result = null;
+      }
+    }
+    if (!result) {
+      // «Невідмовність»: повний архів теж може обірватися на поганому Wi-Fi —
+      // одна повторна спроба з чистого tmpRoot, перш ніж показати помилку.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          result = await updater.downloadUpdate(res.asset, tmpRoot, onProgress, ctx.controller.signal, { platform: process.platform });
+          break;
+        } catch (de) {
+          if (ctx.aborted || attempt >= 2) throw de;
+          logLine('update', 'повне завантаження не вдалося (' + updateErrorText(de) + ') — повтор ' + (attempt + 1) + '/2');
+          cleanupUpdateDir(tmpRoot);
+          await new Promise((r) => setTimeout(r, 800));
+          if (ctx.aborted) { cleanupUpdateDir(tmpRoot); return; }
+        }
+      }
+    }
     if (ctx.aborted) { cleanupUpdateDir(tmpRoot); return; }
-    pendingUpdate = { tmpRoot, newDir, appDir: path.dirname(process.execPath), exePath: process.execPath };
+    pendingUpdate = { tmpRoot, newDir: result.newDir, deletedFiles: result.deleted || [], appDir, exePath: process.execPath };
     emitUpdate({ phase: 'installing', latest: res.latest, percent: 100 });
     await new Promise((resolve) => {
       ctx.delayResolve = resolve;
       ctx.delayTimer = setTimeout(resolve, 600);
     });
-    if (ctx.aborted) { pendingUpdate = null; cleanupUpdateDir(tmpRoot); emitUpdate({ phase: 'idle' }); return; }
+    if (ctx.aborted) { pendingUpdate = null; cleanupUpdateDir(tmpRoot); return; }
+    logLine('update', 'оновлення готове, перезапуск для застосування ' + res.latest);
     app.quit();
   } catch (e) {
-    if (ctx.aborted) logLine('update', 'postponed by user');
-    else { logLine('update', 'check/download failed: ' + String(e && e.message || e).slice(0, 300)); emitUpdate({ phase: 'error', error: String(e && e.message || e).slice(0, 300) }); }
+    if (ctx.aborted) {
+      logLine('update', ctx.postponed ? 'postponed by user' : 'скасовано (бюджет старту)');
+    } else {
+      // Офлайн-застосунок: відсутність мережі/таймаут на старті — не блокуюча помилка.
+      // Пишемо в лог і даємо застосунку працювати; повторна перевірка — пізніше у фоні.
+      const msg = updateErrorText(e);
+      logLine('update', 'check/download failed: ' + msg);
+      if (updateState.phase === 'checking') {
+        emitUpdate({ phase: 'idle', error: msg, checkFailed: true });
+      } else {
+        emitUpdate({ phase: 'error', error: msg });
+      }
+    }
     if (pendingUpdate && pendingUpdate.tmpRoot === ctx.tmpRoot) { pendingUpdate = null; cleanupUpdateDir(ctx.tmpRoot); }
   } finally {
+    if (ctx.budgetTimer) { clearTimeout(ctx.budgetTimer); ctx.budgetTimer = null; }
     if (updateActive === ctx) updateActive = null;
+    // Стартовий аналіз завершено (успіх/офлайн/таймаут/відкладання) — більше
+    // не маємо права тримати сплеш; якщо main все ще в 'checking' (напр. гонка
+    // з abort) — знімаємо його.
+    if (updateState.phase === 'checking' || updateState.phase === 'boot') emitUpdate({ phase: 'idle' });
   }
 }
 ipcMain.handle('update:state', () => updateState);
@@ -722,6 +823,7 @@ ipcMain.handle('update:postpone', () => {
   if (quitting) return false;
   const ctx = updateActive;
   if (ctx) {
+    ctx.postponed = true;
     ctx.aborted = true;
     try { ctx.controller.abort(); } catch (_) {}
     if (ctx.delayTimer) { clearTimeout(ctx.delayTimer); ctx.delayTimer = null; }
@@ -769,12 +871,53 @@ app.on('will-quit', () => {
   if (pendingUpdate) {
     try {
       logLine('update', 'applying ' + pendingUpdate.newDir);
-      updater.launchApply({ tmpDir: pendingUpdate.tmpRoot, newDir: pendingUpdate.newDir, appDir: pendingUpdate.appDir, exePath: pendingUpdate.exePath });
+      updater.launchApply({ tmpDir: pendingUpdate.tmpRoot, newDir: pendingUpdate.newDir, deletedFiles: pendingUpdate.deletedFiles || [], appDir: pendingUpdate.appDir, exePath: pendingUpdate.exePath });
     } catch (e) { logLine('update', 'apply failed: ' + String(e && e.message || e)); }
   }
 });
 ipcMain.handle('app:quitReady', () => { try { ipcMain.emit('app:quitReady'); } catch (_) {} return true; });
 ipcMain.handle('app:info', () => ({ version: BUILD_VERSION, packaged: app.isPackaged, platform: process.platform, userData: root() }));
+
+// courses:list / profiles:list — завжди свіжі дані (після імпорту/видалення) + оновлюють startupState
+// (щоб наступний старт/сплеш бачив актуальний список).
+// --- стартова діагностика (паралельно з оновленням) ---
+// Цілісність курсів, профілі та список курсів рахуються у фоні одразу після
+// старту, поки сплеш ще на екрані. UI показує результат у сплеші і одразу
+// отримує готові дані — без окремого очікування після зникнення сплешу.
+let startupState = { ready: false, courses: [], profiles: [], coursesChecked: 0, coursesBroken: [], coursesHealed: 0, profilesChecked: 0, profilesBroken: [] };
+let startupPromise = null;
+function runStartupDiagnostics() {
+  if (startupPromise) return startupPromise;
+  startupPromise = new Promise((resolve) => {
+    // даємо вікну показати перший кадр сплешу, далі рахуємо синхронно у фоні
+    setImmediate(() => {
+      try {
+        const t0 = Date.now();
+        let integrity = { checked: 0, ok: [], broken: [], moved: [] };
+        try { integrity = courseIntegrity.checkCoursesIntegrity(coursesRoot()); } catch (e) { logLine('startup', 'course integrity failed: ' + String(e && e.message || e).slice(0, 200)); }
+        for (const b of integrity.broken) logLine('startup', 'битий курс ' + b.courseId + ': ' + b.problem + (integrity.moved.some((m) => m.courseId === b.courseId) ? ' (перенесено в courses/.broken)' : ''));
+        let profIntegrity = { checked: 0, ok: [], broken: [], moved: [] };
+        try { profIntegrity = courseIntegrity.checkProfilesIntegrity(path.join(root(), 'profiles')); } catch (e) { logLine('startup', 'profile integrity failed: ' + String(e && e.message || e).slice(0, 200)); }
+        for (const b of profIntegrity.broken) logLine('startup', 'битий профіль ' + b.login + ': ' + b.problem);
+        const courses = listCoursesSync();
+        const profiles = listProfilesSync();
+        startupState = { ready: true, courses, profiles, coursesChecked: integrity.checked, coursesBroken: integrity.broken, coursesHealed: integrity.moved.length, profilesChecked: profIntegrity.checked, profilesBroken: profIntegrity.broken };
+        logLine('startup', 'діагностика: курсів ' + courses.length + ' (перевірено ' + integrity.checked + ', битих ' + integrity.broken.length + '), профілів ' + profiles.length + ' (перевірено ' + profIntegrity.checked + ', битих ' + profIntegrity.broken.length + '), ' + (Date.now() - t0) + ' мс');
+        send('startup:state', startupState);
+      } catch (e) {
+        logLine('startup', 'діагностика впала: ' + String(e && e.message || e).slice(0, 200));
+        startupState = { ...startupState, ready: true };
+        send('startup:state', startupState);
+      }
+      resolve(startupState);
+    });
+  });
+  return startupPromise;
+}
+ipcMain.handle('startup:state', () => startupState);
+ipcMain.handle('startup:courses', () => { try { startupState.courses = listCoursesSync(); } catch (_) {} return startupState.courses; });
+ipcMain.handle('startup:profiles', () => { try { startupState.profiles = listProfilesSync(); } catch (_) {} return startupState.profiles; });
+ipcMain.handle('startup:refreshCourses', () => { try { startupState.courses = listCoursesSync(); send('startup:state', startupState); } catch (_) {} return startupState.courses; });
 
 // --- single instance ---
 const gotLock = app.requestSingleInstanceLock();
@@ -785,14 +928,32 @@ if (!gotLock) {
     if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
   });
   app.whenReady().then(() => {
-    // прибираємо покинуті тимчасові теки попередніх сесій (root/TEMP)
+    // Якщо попереднє оновлення впало (apply-скрипт записав update-apply.log з
+    // помилкою) — прибираємо його слід і логуємо, щоб було видно в app.log.
+    try {
+      const tmpBase = tempRoot();
+      const prevLogs = fs.existsSync(tmpBase) ? fs.readdirSync(tmpBase).map((n) => path.join(tmpBase, n, 'update-apply.log')).filter((f) => fs.existsSync(f)) : [];
+      for (const prev of prevLogs) {
+        const txt = fs.readFileSync(prev, 'utf8');
+        logLine('update', 'попередній apply: ' + txt.trim().split(/\r?\n/).slice(-3).join(' | ').slice(0, 400));
+      }
+    } catch (_) {}
+    // прибираємо покинуті тимчасові теки попередніх сесій (root/TEMP), але не чіпаємо
+    // теку, якщо в ній лишився update-apply.log (щойно прочитаний).
     try {
       const tmpBase = tempRoot();
       if (fs.existsSync(tmpBase)) for (const n of fs.readdirSync(tmpBase)) { try { fs.rmSync(path.join(tmpBase, n), { recursive: true, force: true }); } catch (_) {} }
     } catch (_) {}
     createWindow();
-    setTimeout(checkUpdateOnStart, 2500);
-    win.webContents.once('did-finish-load', () => send('update:state', updateState));
+    // Все стартове — паралельно: перевірка оновлення (мережа) і діагностика
+    // курсів/профілів (диск) стартують одночасно, поки сплеш на екрані.
+    runStartupDiagnostics();
+    checkUpdateOnStart();
+    win.webContents.once('did-finish-load', () => {
+      const st = (updateState.phase === 'boot' && lastUpdateSent && lastUpdateSent.phase) ? lastUpdateSent : updateState;
+      send('update:state', st);
+      send('startup:state', startupState);
+    });
   });
   app.on('window-all-closed', () => { if (!quitting && !pendingUpdate) app.quit(); });
 }

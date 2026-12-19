@@ -44,6 +44,10 @@ contextBridge.exposeInMainWorld('api', {
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   openLogs: () => ipcRenderer.invoke('logs:open'),
   logWrite: (level, msg) => ipcRenderer.invoke('log:write', { level, msg }),
+  // стартова діагностика (паралельно зі сплешем)
+  getStartupState: () => ipcRenderer.invoke('startup:state'),
+  onStartupState: (cb) => { const l = (_e, p) => cb(p); ipcRenderer.on('startup:state', l); return () => ipcRenderer.removeListener('startup:state', l); },
+  refreshCourses: () => ipcRenderer.invoke('startup:refreshCourses'),
   // оновлення / вихід
   getUpdateState: () => ipcRenderer.invoke('update:state'),
   postponeUpdate: () => ipcRenderer.invoke('update:postpone'),

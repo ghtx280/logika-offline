@@ -22,14 +22,47 @@
   import Floppy from './components/ui/Floppy.svelte';
 
   onMount(() => {
+    // Все стартове — паралельно: оновлення (мережа), діагностика курсів/профілів
+    // (main, диск) і завантаження списку курсів/профілів. Сплеш тримається до
+    // першої відповіді update:state; дані курсів/профілів підтягуються під ним
+    // і до моменту появи UI вже готові.
     flow.loadCourses();
-    const offUpdate = window.api.onUpdateState((st) => { app.update = st || { phase: 'idle' }; });
+    let disposed = false;
+    const applyUpdate = (st: any) => { if (!disposed) app.update = st || { phase: 'idle' }; };
+    const offUpdate = window.api.onUpdateState(applyUpdate);
+    window.api.getUpdateState().then((st) => { if (st && st.phase) applyUpdate(st); }).catch(() => { if (!disposed) app.update = { phase: 'idle' }; });
+
+    const applyStartup = (st: any) => {
+      if (disposed || !st) return;
+      app.startup = {
+        ready: !!st.ready,
+        coursesChecked: st.coursesChecked || 0,
+        coursesBroken: Array.isArray(st.coursesBroken) ? st.coursesBroken : [],
+        coursesHealed: st.coursesHealed || 0,
+        profilesChecked: st.profilesChecked || 0,
+        profilesBroken: Array.isArray(st.profilesBroken) ? st.profilesBroken : [],
+      };
+      // Дані, пораховані в main, одразу кладемо у стан UI — під сплешем, без очікування.
+      if (Array.isArray(st.courses) && st.courses.length) app.courses = st.courses;
+      if (Array.isArray(st.profiles) && st.profiles.length) app.profiles = st.profiles;
+    };
+    const offStartup = window.api.onStartupState?.(applyStartup);
+    window.api.getStartupState?.().then((st) => { if (st && st.ready) applyStartup(st); }).catch(() => {});
+
+    // Запобіжник: якщо main з якоїсь причини не надіслав стан (вікно перезавантажилось,
+    // IPC загубився), сплеш не висить вічно — відкриваємо застосунок.
+    const bootFallback = setTimeout(() => {
+      if (!disposed && (app.update.phase === 'boot' || app.update.phase === 'checking')) {
+        window.api.logWrite?.('warn', 'update:state не прийшов за 12 с — відкриваємо застосунок').catch(() => {});
+        app.update = { ...app.update, phase: 'idle' };
+      }
+    }, 12000);
     const offQuit = window.api.onBeforeQuit(async () => {
       try { await flushPendingCodeSave(); } catch (_) {}
       try { await window.api.stopRun(); } catch (_) {}
       try { await window.api.quitReady(); } catch (_) {}
     });
-    return () => { offUpdate?.(); offQuit?.(); };
+    return () => { disposed = true; clearTimeout(bootFallback); offUpdate?.(); offStartup?.(); offQuit?.(); };
   });
 
   function isTypingTarget(t: EventTarget | null): boolean {
@@ -43,6 +76,8 @@
     return !['radio', 'checkbox', 'button', 'submit', 'reset', 'file', 'range', 'color'].includes(type);
   }
   function onKey(e: KeyboardEvent) {
+    // Під час сплешу/оновлення клавіатурні шорткати головного UI не діють.
+    if (booting) return;
     if (e.key === 'Escape') {
       app.answerModal = null; app.needModal = null; app.resetModal = false; app.imageModal = ''; app.settingsOpen = false;
       return;
@@ -71,6 +106,13 @@
       }
     }
   }
+  // Головний UI гейтиться сплешем, поки триває стартовий аналіз (boot/checking/
+  // downloading/installing). error показуємо поверх UI лише як модалку (помилка
+  // завантаження під час роботи), але не як блокуючий старт.
+  const booting = $derived(
+    app.update.phase === 'boot' || app.update.phase === 'checking'
+    || app.update.phase === 'downloading' || app.update.phase === 'installing'
+  );
   const isTask = $derived(app.view === 'task');
   const showChrome = $derived(app.view === 'home' || app.view === 'task');
   const dotState = $derived(app.syncDot.state);
@@ -83,7 +125,10 @@
   );
 </script>
 <svelte:window onkeydown={onKey} />
-<div class="flex h-screen flex-col overflow-hidden bg-[linear-gradient(180deg,#f6f2fd_0%,#efe9fa_100%)] font-sans text-[#241536] antialiased">
+{#if booting}
+  <UpdateOverlay />
+{:else}
+<div class="flex h-screen flex-col overflow-hidden bg-[linear-gradient(180deg,#f6f2fd_0%,#efe9fa_100%)] font-sans text-[#241536] antialiased" inert={app.update.phase === 'error' ? true : undefined}>
   <header class="sticky top-0 z-[80] flex h-[54px] shrink-0 items-center justify-between border-b border-[#e7ddf7] bg-white/90 px-5 backdrop-blur">
     {#if !isTask}
       <div class="flex w-full items-center justify-between gap-3">
@@ -161,6 +206,7 @@
   <SettingsModal />
   <LoaderOverlay />
   <SyncErrorModal />
-  <UpdateOverlay />
+  {#if app.update.phase === 'error'}<UpdateOverlay />{/if}
 </div>
+{/if}
 

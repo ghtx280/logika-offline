@@ -30,6 +30,7 @@ export interface SyncResult { ok: boolean; cancelled?: boolean; human?: string; 
 export interface RunOutputEvent { type: 'stdout' | 'stderr' | 'exit'; text?: string; code?: number | null }
 export interface RunResult { code: number; stdout: string; stderr: string; timedOut?: boolean }
 export interface UpdateState { phase: string; version?: string; latest?: string; percent?: number; error?: string; stage?: string }
+export interface StartupState { ready: boolean; courses?: CourseMeta[]; profiles?: Profile[]; coursesChecked?: number; coursesBroken?: { courseId: string; problem: string }[]; coursesHealed?: number; profilesChecked?: number; profilesBroken?: { login: string; problem: string }[] }
 
 export interface Api {
   listCourses(): Promise<CourseMeta[]>;
@@ -73,6 +74,10 @@ export interface Api {
   openExternal(url: string): Promise<boolean>;
   openLogs(): Promise<boolean>;
   logWrite(level: string, msg: string): Promise<boolean>;
+
+  getStartupState(): Promise<StartupState>;
+  onStartupState(cb: (s: StartupState) => void): () => void;
+  refreshCourses(): Promise<CourseMeta[]>;
 
   getUpdateState(): Promise<UpdateState>;
   postponeUpdate(): Promise<boolean>;

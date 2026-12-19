@@ -1,12 +1,17 @@
 'use strict';
 // Автооновлення через GitHub Releases (публічний репозиторій лише з кодом).
 // Версії — timestamp YYMMDDHHMM (напр. 2612161856), порівнюються як числа.
-const fs = require('node:fs');
+// Electron-хук asar перехоплює шляхи *.asar через звичайний fs: читання/
+// копіювання app.asar падає з «Invalid package <path>». Тому файлові операції
+// в апдейтері — через original-fs; у чистому Node (тести, білд) його нема — fallback.
+let fs;
+try { fs = require('original-fs'); } catch (_) { fs = require('node:fs'); }
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const yauzl = require('yauzl');
+const patchCore = require('./patch');
 
 const DEFAULT_REPO = 'ghtx280/logika-offline';
 
@@ -22,6 +27,11 @@ function assetName(version, platform, arch) {
   const p = platform === 'win32' ? 'win' : 'linux';
   return 'LogikaOffline-' + version + '-' + p + '-' + (arch || 'x64') + '.zip';
 }
+function patchAssetName(fromVersion, toVersion, platform, arch) {
+  const p = platform === 'win32' ? 'win' : 'linux';
+  return 'LogikaOffline-patch-' + fromVersion + '-' + toVersion + '-' + p + '-' + (arch || 'x64') + '.zip';
+}
+function platformShort(platform) { return platform === 'win32' ? 'win' : platform; }
 
 async function fetchJson(url, timeoutMs = 10000) {
   const ctrl = new AbortController();
@@ -41,7 +51,11 @@ async function checkForUpdate({ repo = DEFAULT_REPO, current, platform = process
   const assets = (rel.assets || []).map(a => ({ name: a.name, url: a.browser_download_url, size: a.size, digest: a.digest || null }));
   const pick = assets.find(a => a.name === wanted) || assets.find(a => /\.zip$/i.test(a.name) && new RegExp('-' + (platform === 'win32' ? 'win' : 'linux') + '[.-]').test(a.name));
   if (!pick) throw new Error('У релізі ' + tag + ' немає архіву для ' + platform + '-' + arch);
-  return { available: true, current: String(current || ''), latest: String(tag || ''), version: parseVersion(tag), asset: pick };
+  const toNum = parseVersion(tag);
+  const fromNum = parseVersion(current);
+  const patchWanted = patchAssetName(fromNum, toNum, platform, arch);
+  const patchPick = (fromNum > 0 && toNum > fromNum) ? (assets.find(a => a.name === patchWanted) || null) : null;
+  return { available: true, current: String(current || ''), latest: String(tag || ''), version: toNum, currentVersion: fromNum, asset: pick, patch: patchPick };
 }
 
 async function downloadFile(url, dest, onProgress, timeoutMs = 120000, signal = null) {
@@ -57,29 +71,67 @@ async function downloadFile(url, dest, onProgress, timeoutMs = 120000, signal = 
     if (signal.aborted) ctrl.abort();
     else signal.addEventListener('abort', onAbort, { once: true });
   }
+  let out = null;
+  let wrote = 0;
+  const cleanup = () => {
+    if (out) { try { out.destroy(); } catch (_) {} out = null; }
+    try { if (fs.existsSync(dest)) fs.rmSync(dest, { force: true }); } catch (_) {}
+  };
   try {
     const res = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': 'logika-offline' } });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const total = Number(res.headers.get('content-length') || 0);
-    const out = fs.createWriteStream(dest);
+    out = fs.createWriteStream(dest);
+    // 'error' обов'язково вішаємо одразу: інакше при скасуванні/обриві потік може
+    // кинути необроблену ERR_STREAM_DESTROYED (Unhandled 'error' event) і впасти main.
+    let streamErr = null;
+    let drainWaiter = null;
+    out.on('error', (e) => {
+      streamErr = e;
+      if (drainWaiter) { const w = drainWaiter; drainWaiter = null; w.reject(e); }
+    });
     const reader = res.body.getReader();
     let got = 0;
+    let loopErr = null;
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         arm();
         got += value.length;
-        if (!out.write(Buffer.from(value))) await new Promise(r => out.once('drain', r));
+        if (streamErr) throw streamErr;
+        if (!out.write(Buffer.from(value))) {
+          await new Promise((resolve, reject) => {
+            drainWaiter = { resolve, reject };
+            out.once('drain', () => { drainWaiter = null; resolve(); });
+          });
+        }
         if (onProgress) onProgress({ got, total });
       }
     } catch (e) {
-      try { out.destroy(); } catch (_) {}
+      loopErr = new Error('Завантаження перервалося: отримано ' + Math.round(got / 1048576) + (total ? ' МБ з ' + Math.round(total / 1048576) : '') + ' МБ (' + String(e && e.message || e) + '). Спробуй ще раз або перевір з’єднання.');
+    }
+    if (loopErr) {
+      cleanup();
+      throw loopErr;
+    }
+    try {
+      await new Promise((resolve, reject) => { out.once('error', reject); out.end(() => resolve()); });
+    } catch (e) {
+      cleanup();
       throw new Error('Завантаження перервалося: отримано ' + Math.round(got / 1048576) + (total ? ' МБ з ' + Math.round(total / 1048576) : '') + ' МБ (' + String(e && e.message || e) + '). Спробуй ще раз або перевір з’єднання.');
     }
-    await new Promise((resolve, reject) => { out.on('error', reject); out.end(() => resolve()); });
-    if (total && got < total) throw new Error('Завантаження неповне: отримано ' + Math.round(got / 1048576) + ' МБ з ' + Math.round(total / 1048576) + ' МБ. Спробуй ще раз або перевір з’єднання.');
+    wrote = got;
+    if (total && wrote < total) {
+      cleanup();
+      throw new Error('Завантаження неповне: отримано ' + Math.round(wrote / 1048576) + ' МБ з ' + Math.round(total / 1048576) + ' МБ. Спробуй ще раз або перевір з’єднання.');
+    }
     return dest;
+  } catch (e) {
+    // Будь-яка помилка (мережа, HTTP, неповне завантаження, скасування) не має
+    // лишати недописаний файл у TEMP.
+    if (!(e && /^Завантаження /.test(String(e.message || '')))) cleanup();
+    throw e;
   } finally {
     if (t) clearTimeout(t);
     if (signal) signal.removeEventListener('abort', onAbort);
@@ -116,46 +168,127 @@ function extractZip(zipPath, destDir, onProgress) {
   });
 }
 
-function writeLinuxScript(tmpDir) {
+function shQuote(s) { return "'" + String(s).split("'").join("'\\''") + "'"; }
+function safeDeleted(deletedFiles) { return (deletedFiles || []).filter((r) => patchCore.isSafeRel(r) && !String(r).includes('"')); }
+
+// apply-скрипти: «невідмовний» режим — робимо резервну копію поточної збірки,
+// застосовуємо оновлення, а якщо копіювання впало — повертаємо backup і
+// запускаємо стару робочу версію. Лог — update-apply.log у tmpDir.
+function writeLinuxScript(tmpDir, deletedFiles = []) {
   const script = path.join(tmpDir, 'apply-update.sh');
-  const body = ['#!/bin/sh',
+  const logPath = path.join(tmpDir, 'update-apply.log');
+  const lines = [
+    '#!/bin/sh',
+    '# args: PID NEW DST EXE',
     'PID="$1"; NEW="$2"; DST="$3"; EXE="$4"',
+    'BACKUP="$DST/../.update-backup-' + path.basename(tmpDir) + '"',
+    'LOG=' + JSON.stringify(logPath),
+    'log() { echo "$(date -Iseconds 2>/dev/null || date) $*" >> "$LOG" 2>/dev/null; }',
+    'log "wait for pid $PID"',
     'while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done',
-    'cp -a "$NEW"/. "$DST"/',
-    'rm -rf "$NEW" "$0"',
+    'rm -rf "$BACKUP"; mkdir -p "$BACKUP" 2>/dev/null',
+  ];
+  for (const rel of safeDeleted(deletedFiles)) lines.push('rm -rf -- "$DST"/' + shQuote(rel));
+  lines.push(
+    'if ! cp -a "$DST"/. "$BACKUP"/; then log "backup failed, abort apply"; rm -rf "$BACKUP"; exec "$EXE" >/dev/null 2>&1 & exit 0; fi',
+    'log "backup ok, applying"',
+  );
+  lines.push(
+    'if ! cp -a "$NEW"/. "$DST"/; then',
+    '  log "copy failed, restoring backup"',
+    '  cp -a "$BACKUP"/. "$DST"/ 2>/dev/null',
+    '  rm -rf "$BACKUP" "$NEW" "$0"',
+    '  chmod +x "$EXE" 2>/dev/null',
+    '  exec "$EXE" >/dev/null 2>&1 &',
+    '  exit 0',
+    'fi',
+    'rm -rf "$NEW" "$BACKUP" "$0"',
     'chmod +x "$EXE" 2>/dev/null',
+    'log "apply done, starting new version"',
     'if command -v setsid >/dev/null 2>&1; then setsid "$EXE" >/dev/null 2>&1 & else "$EXE" >/dev/null 2>&1 & fi',
-    'exit 0', ''].join('\n');
-  fs.writeFileSync(script, body, { mode: 0o755 });
+    'exit 0', ''
+  );
+  fs.writeFileSync(script, lines.join('\n'), { mode: 0o755 });
   return script;
 }
 
-function writeWinScript(tmpDir) {
+function writeWinScript(tmpDir, deletedFiles = []) {
   const script = path.join(tmpDir, 'apply-update.cmd');
+  const logPath = path.join(tmpDir, 'update-apply.log').replace(/%/g, '%%');
+  // «Невідмовний» apply: backup → apply; при будь-якій помилці copy — restore backup і
+  // запуск старої версії. Якщо новий exe не запустився (start повернув помилку) — теж
+  // restore. Все пишемо в update-apply.log, який main на наступному старті забирає в app.log.
   const body = [
     '@echo off',
+    'setlocal',
     'set "PID=%~1"',
     'set "NEW=%~2"',
     'set "DST=%~3"',
     'set "EXE=%~4"',
+    'for %%F in ("%EXE%") do set "EXENAME=%%~nxF"',
+    'set "BACKUP=%DST%\\.update-backup-' + path.basename(tmpDir) + '"',
+    'set "LOG=' + logPath + '"',
+    'call :log "wait for pid %PID%"',
     ':wait',
     'tasklist /FI "PID eq %PID%" 2>nul | findstr /C:" %PID% " >nul && (timeout /t 1 /nobreak >nul & goto wait)',
-    'xcopy "%NEW%\*" "%DST%\" /E /I /Y /Q >nul',
+    'if exist "%BACKUP%" rmdir /S /Q "%BACKUP%" >nul 2>&1',
+    'mkdir "%BACKUP%" >nul 2>&1',
+    'xcopy "%DST%\\*" "%BACKUP%\\" /E /I /Y /Q >nul 2>&1',
+    'if errorlevel 1 (call :log "backup failed, abort apply" & rmdir /S /Q "%BACKUP%" >nul 2>&1 & start "" "%EXE%" & exit /b 0)',
+    'if not exist "%BACKUP%\\%EXENAME%" (call :log "backup incomplete, abort apply" & rmdir /S /Q "%BACKUP%" >nul 2>&1 & start "" "%EXE%" & exit /b 0)',
+    'call :log "backup ok, applying"',
+    'xcopy "%NEW%\\*" "%DST%\\" /E /I /Y /Q >nul 2>&1',
+    'if errorlevel 1 goto restore',
+    'call :log "apply done, starting new version"',
+    'start "" "%EXE%"',
+    'if errorlevel 1 goto restore_after',
+    'ping -n 5 127.0.0.1 >nul',
+    'tasklist /FI "IMAGENAME eq %EXENAME%" 2>nul | findstr /I "%EXENAME%" >nul || (call :log "new version did not stay alive, restoring backup" & goto restore_after)',
+    'rmdir /S /Q "%NEW%" >nul 2>&1',
+    'rmdir /S /Q "%BACKUP%" >nul 2>&1',
+    'del "%~f0" >nul 2>&1',
+    'exit /b 0',
+    ':restore',
+    'call :log "copy failed, restoring backup"',
+    'xcopy "%BACKUP%\\*" "%DST%\\" /E /I /Y /Q >nul 2>&1',
+    'rmdir /S /Q "%BACKUP%" >nul 2>&1',
     'rmdir /S /Q "%NEW%" >nul 2>&1',
     'del "%~f0" >nul 2>&1',
     'start "" "%EXE%"',
-    'exit /b 0', ''].join('\r\n');
-  fs.writeFileSync(script, body, 'utf8');
+    'exit /b 0',
+    ':restore_after',
+    'if exist "%BACKUP%" xcopy "%BACKUP%\\*" "%DST%\\" /E /I /Y /Q >nul 2>&1',
+    'rmdir /S /Q "%BACKUP%" >nul 2>&1',
+    'start "" "%EXE%"',
+    'del "%~f0" >nul 2>&1',
+    'exit /b 0',
+    ':log',
+    'echo %~1>>"%LOG%"',
+    'exit /b 0',
+    '',
+  ];
+  const deleteLines = safeDeleted(deletedFiles).flatMap((rel) => {
+    const winRel = rel.split('/').join('\\');
+    return [
+      'rmdir /S /Q "%DST%\\' + winRel + '" >nul 2>&1',
+      'del /F /Q "%DST%\\' + winRel + '" >nul 2>&1',
+    ];
+  });
+  const backupIdx = body.indexOf('xcopy "%DST%\\*" "%BACKUP%\\" /E /I /Y /Q >nul 2>&1');
+  const fullBody = deleteLines.length && backupIdx >= 0
+    ? body.slice(0, backupIdx).concat(deleteLines, body.slice(backupIdx))
+    : body;
+  fs.writeFileSync(script, fullBody.join('\r\n'), 'utf8');
   return script;
 }
 
 // Після виходу програми замінює файли в теці застосунку і перезапускає його.
-function launchApply({ tmpDir, newDir, appDir, exePath, platform = process.platform, pid = process.pid, spawnFn = spawn }) {
+function launchApply({ tmpDir, newDir, appDir, exePath, deletedFiles = [], platform = process.platform, pid = process.pid, spawnFn = spawn }) {
   if (platform === 'win32') {
-    const script = writeWinScript(tmpDir);
+    const script = writeWinScript(tmpDir, deletedFiles);
     return spawnFn('cmd.exe', ['/c', script, String(pid), newDir, appDir, exePath], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
   }
-  const script = writeLinuxScript(tmpDir);
+  const script = writeLinuxScript(tmpDir, deletedFiles);
   return spawnFn('/bin/sh', [script, String(pid), newDir, appDir, exePath], { detached: true, stdio: 'ignore' }).unref();
 }
 
@@ -197,16 +330,7 @@ function zipTotalSize(zipPath) {
   });
 }
 
-async function downloadUpdate(asset, tmpRoot, onProgress, signal = null) {
-  fs.mkdirSync(tmpRoot, { recursive: true });
-  const zipPath = path.join(tmpRoot, 'update.zip');
-  let lastPct = 0;
-  const report = (percent, extra) => {
-    const pct = Math.max(lastPct, Math.min(100, Math.round(percent)));
-    lastPct = pct;
-    if (onProgress) onProgress({ percent: pct, ...extra });
-  };
-  await downloadFile(asset.url, zipPath, (p) => report(p.total ? p.got * 60 / p.total : 0, { got: p.got, total: p.total }), 120000, signal);
+async function verifyDownloaded(zipPath, asset) {
   if (asset && asset.size) {
     const actualSize = fs.statSync(zipPath).size;
     if (actualSize !== Number(asset.size)) throw new Error('Завантаження неповне: файл ' + Math.round(actualSize / 1048576) + ' МБ замість ' + Math.round(Number(asset.size) / 1048576) + ' МБ. Спробуй ще раз.');
@@ -216,6 +340,36 @@ async function downloadUpdate(asset, tmpRoot, onProgress, signal = null) {
     const actual = await sha256File(zipPath);
     if (actual !== expected) throw new Error('Контрольна сума оновлення не збігається');
   }
+}
+
+function dirSizeSync(dir) {
+  let total = 0;
+  const stack = [dir];
+  while (stack.length) {
+    const cur = stack.pop();
+    let entries;
+    try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch (_) { continue; }
+    for (const e of entries) {
+      const p = path.join(cur, e.name);
+      if (e.isDirectory()) stack.push(p);
+      else { try { total += fs.lstatSync(p).size; } catch (_) {} }
+    }
+  }
+  return total;
+}
+
+async function downloadUpdate(asset, tmpRoot, onProgress, signal = null, opts = {}) {
+  const platform = opts.platform || process.platform;
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  const zipPath = path.join(tmpRoot, 'update.zip');
+  let lastPct = 0;
+  const report = (percent, extra) => {
+    const pct = Math.max(lastPct, Math.min(100, Math.round(percent)));
+    lastPct = pct;
+    if (onProgress) onProgress({ percent: pct, ...extra });
+  };
+  await downloadFile(asset.url, zipPath, (p) => report(p.total ? p.got * 60 / p.total : 0, { got: p.got, total: p.total, stage: 'download' }), 120000, signal);
+  await verifyDownloaded(zipPath, asset);
   if (signal && signal.aborted) throw new Error('Завантаження оновлення скасовано');
   const totalUncompressed = await zipTotalSize(zipPath);
   try {
@@ -230,9 +384,59 @@ async function downloadUpdate(asset, tmpRoot, onProgress, signal = null) {
     const pct = 65 + 30 * (total ? Math.min(1, n / total) : 0);
     report(pct, { files: n, stage: 'extract' });
   });
-  verifyExtracted(newDir, process.platform);
+  verifyExtracted(newDir, platform);
   report(95, {});
   return { zipPath, newDir };
 }
 
-module.exports = { parseVersion, isNewer, assetName, checkForUpdate, downloadFile, extractZip, downloadUpdate, launchApply, verifyExtracted, requiredRuntimeFiles, zipTotalSize, DEFAULT_REPO };
+async function downloadPatchUpdate(asset, opts, tmpRoot, onProgress, signal = null) {
+  const { fromVersion, toVersion, platform = process.platform, arch = process.arch, appDir } = opts || {};
+  if (!appDir) throw new Error('downloadPatchUpdate: немає appDir');
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  const zipPath = path.join(tmpRoot, 'patch.zip');
+  let lastPct = 0;
+  const report = (percent, extra) => {
+    const pct = Math.max(lastPct, Math.min(100, Math.round(percent)));
+    lastPct = pct;
+    if (onProgress) onProgress({ percent: pct, ...extra });
+  };
+  await downloadFile(asset.url, zipPath, (p) => report(p.total ? p.got * 55 / p.total : 0, { got: p.got, total: p.total, stage: 'download' }), 120000, signal);
+  await verifyDownloaded(zipPath, asset);
+  if (signal && signal.aborted) throw new Error('Завантаження оновлення скасовано');
+  try {
+    const sfs = fs.statfsSync(tmpRoot);
+    const free = sfs.bavail * sfs.bsize;
+    const needed = dirSizeSync(appDir) + 100 * 1024 * 1024;
+    if (free < needed) throw new Error('Не вистачає місця на диску для оновлення: вільно ' + Math.round(free / 1048576) + ' МБ, потрібно приблизно ' + Math.round(needed / 1048576) + ' МБ. Звільни місце і спробуй ще раз.');
+  } catch (e) { if (/місця на диску/.test(String(e && e.message))) throw e; }
+  const patchDir = path.join(tmpRoot, 'patch');
+  const mergedDir = path.join(tmpRoot, 'merged');
+  try {
+    report(60, { files: 0, stage: 'extract' });
+    await extractZip(zipPath, patchDir, (n, total) => {
+      report(60 + (total ? Math.min(1, n / total) * 25 : 0), { files: n, stage: 'extract' });
+    });
+    const meta = patchCore.validatePatchMeta(
+      JSON.parse(fs.readFileSync(path.join(patchDir, patchCore.PATCH_META_NAME), 'utf8')),
+      { fromVersion, toVersion, platform: platformShort(platform) }
+    );
+    await patchCore.verifyPatchFiles(patchDir, meta);
+    if (signal && signal.aborted) throw new Error('Завантаження оновлення скасовано');
+    report(88, { stage: 'extract' });
+    fs.cpSync(appDir, mergedDir, { recursive: true, dereference: false });
+    patchCore.applyPatchOverlay(patchDir, mergedDir, meta, (n, total) => {
+      report(88 + (total ? (n / total) * 7 : 0), { files: n, stage: 'extract' });
+    });
+    verifyExtracted(mergedDir, platform);
+    report(97, {});
+    return { zipPath, newDir: mergedDir, deleted: meta.deleted || [], isPatch: true, patchMeta: { fromVersion: meta.fromVersion, toVersion: meta.toVersion } };
+  } catch (e) {
+    // Прибираємо недоготовлені merged/patch, щоб повний архів або повтор почалися з чистого tmpRoot.
+    try { fs.rmSync(mergedDir, { recursive: true, force: true }); } catch (_) {}
+    try { fs.rmSync(patchDir, { recursive: true, force: true }); } catch (_) {}
+    try { fs.rmSync(zipPath, { force: true }); } catch (_) {}
+    throw e;
+  }
+}
+
+module.exports = { parseVersion, isNewer, assetName, patchAssetName, checkForUpdate, downloadFile, extractZip, downloadUpdate, downloadPatchUpdate, launchApply, verifyExtracted, requiredRuntimeFiles, zipTotalSize, dirSizeSync, DEFAULT_REPO };

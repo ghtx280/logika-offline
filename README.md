@@ -11,7 +11,7 @@
 - **Збереження** з дебаунсом ~5 с, анімована дискета під час запису, збереження одразу перед відповіддю/перемиканням/виходом, помилки запису показуються.
 - **Кнопка «Відповісти» завжди активна**: якщо відповісти ще не можна, відкривається модалка з поясненням, чого бракує.
 - **Механіки**: CHOICE, GAP_TEXT (input та dnd-пропуски, у т.ч. `strong[data-gap]`), MATCH, DND, SEQUENCE (кілька колонок, `enableDndBetweenColumns`, `disableOrderCheckingInsideColumn`), ESSAY (картинки, `question`/`hint`, вкладення файлів у профілі), ACHIEVEMENT (клікабельні картинки-лінки, `backgroundImage`, `position`, локальні матеріали), KEYBOARD (друк заданого тексту), CHOOSE_SELECTED_WORD (вибір слова в реченні), FRAME (вбудований довідник Canva + кнопка відкриття в браузері), PYTHON (запуск коду, інтерактивний ввід, автоперевірка, підказки `hint`).
-- **Автооновлення** через GitHub Releases: timestamp-версії `YYMMDDHHMM` (напр. `2612161856`), архіви `LogikaOffline-<version>-<win|linux>-x64.zip`. Перевірка при старті, завантаження, заміна файлів і перезапуск.
+- **Автооновлення** через GitHub Releases: timestamp-версії `YYMMDDHHMM` (напр. `2612161856`), архіви `LogikaOffline-<version>-<win|linux>-x64.zip`. Перевірка стартує одразу при запуску (без setTimeout) і блокує вхід повноекранним сплешем з анімацією, поки триває перевірка/завантаження (загальний бюджет ~11 с; без інтернету сплеш сам зникає, застосунок працює офлайн, помилка — в `logs/app.log`). Далі завантаження, заміна файлів і перезапуск. Якщо в релізі є дельта-патч саме від поточної версії (`LogikaOffline-patch-<from>-<to>-<win|linux>-x64.zip`), качається лише він (типово ~13 МБ — тільки `app.asar`); інакше — повний архів. `LOGIKA_NO_UPDATE=1` миттєво пропускає сплеш і перевірку (для дев-розробки). Під час сплешу паралельно рахуються цілісність курсів/профілів (битий курс переноситься в courses/.broken, профіль — у profiles/.broken) і завантаження списків; застосування оновлення «невідмовне»: backup → apply → перевірка, що нова версія стартувала, інакше автоматичний restore старої з логом update-apply.log. Дельта-патч — основний шлях; якщо він не вдався (немає патчу від твоєї версії, збій хешу, обрив), апдейтер сам переходить на повний архів (з повторною спробою) — жодних дій користувача.
 
 ## Розробка
 
@@ -26,7 +26,16 @@
     npm run build:renderer
     npm run dist                   # dist/LogikaOffline-*.zip (portable)
 
-У `resources/python` має лежати бандл лише цільової ОС.
+Python у збірку потрапляє per-platform (`win.extraResources` / `linux.extraResources` у `package.json`): у Windows-zip лежить лише `resources/python/win32-x64`, у Linux-zip — лише `linux-x64`, чужа ОС не їде.
+
+### Дельта-патчі оновлення
+
+Після `npm run dist` для кожної платформи:
+
+    node scripts/make-patch.mjs --platform win --prev-manifest dist/manifest-<PREV>-win.json --new-dir dist/win-unpacked --to <NEW> --out dist/patches/LogikaOffline-patch-<PREV>-<NEW>-win-x64.zip --out-manifest dist/manifest-<NEW>-win.json
+    node scripts/make-patch.mjs --platform linux --prev-manifest dist/manifest-<PREV>-linux.json --new-dir dist/linux-unpacked --to <NEW> --out dist/patches/LogikaOffline-patch-<PREV>-<NEW>-linux-x64.zip --out-manifest dist/manifest-<NEW>-linux.json
+
+У реліз тим самим тегом ідуть: повні zip (перейменовані у `LogikaOffline-<NEW>-<plat>-x64.zip`, як зараз), патчі та маніфести (`LogikaOffline-manifest-<NEW>-<plat>-x64.json`). Маніфест попередньої версії — файл від попередньої збірки або `gh release download v<PREV> --pattern "LogikaOffline-manifest-<PREV>-*.json"`. Патч дійсний лише від безпосередньо попередньої версії; користувачам старших версій апдейтер сам завантажить повний архів.
 
 ## Формат ZIP-курсу
 

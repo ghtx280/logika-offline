@@ -42,7 +42,8 @@ function zipEntries(zipPath) {
   });
 }
 
-const zips = fs.existsSync('dist') ? fs.readdirSync('dist').filter((n) => n.endsWith('.zip')) : [];
+// Дельта-патчі (dist/patches/, LogikaOffline-patch-…) — не повні збірки, пропускаємо.
+const zips = fs.existsSync('dist') ? fs.readdirSync('dist').filter((n) => n.endsWith('.zip') && !n.includes('-patch-')) : [];
 for (const name of zips) {
   const plat = PLATFORMS.find((p) => name.toLowerCase().includes(p.zipHint));
   const needed = plat ? requiredFor(plat.exe).map((r) => r.split(path.sep).join('/')) : COMMON;
