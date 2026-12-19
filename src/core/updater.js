@@ -138,6 +138,10 @@ async function downloadFile(url, dest, onProgress, timeoutMs = 120000, signal = 
   }
 }
 
+// Розпакування zip. Прискорення:
+//  - кеш створених директорій (тисячі дрібних файлів не роблять mkdirSync кожен),
+//  - запис через fs.writeSync у вже відкритий fd (без createWriteStream/pipe на кожен файл),
+//  - на великих файлах дані читаються потоками, тому пам'ять не росте.
 function extractZip(zipPath, destDir, onProgress) {
   return new Promise((resolve, reject) => {
     fs.mkdirSync(destDir, { recursive: true });
@@ -145,21 +149,37 @@ function extractZip(zipPath, destDir, onProgress) {
       if (err) return reject(err);
       let count = 0;
       const total = Number(zf.entryCount) || 0;
+      const madeDirs = new Set([destDir]);
+      const ensureDir = (dir) => {
+        if (madeDirs.has(dir)) return;
+        fs.mkdirSync(dir, { recursive: true });
+        madeDirs.add(dir);
+      };
+      const finishEntry = () => {
+        count++;
+        if (onProgress) onProgress(count, total);
+        zf.readEntry();
+      };
       zf.on('error', reject);
       zf.on('entry', (entry) => {
         const name = String(entry.fileName || '').replace(/\\/g, '/');
         if (name.endsWith('/')) { zf.readEntry(); return; }
         if (name.startsWith('/') || /^[a-zA-Z]:/.test(name) || name.split('/').includes('..')) { zf.readEntry(); return; }
         const outPath = path.join(destDir, name);
-        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        ensureDir(path.dirname(outPath));
         zf.openReadStream(entry, (e2, stream) => {
           if (e2) return reject(e2);
-          const out = fs.createWriteStream(outPath);
-          out.on('error', (e) => reject(new Error('Не вдалося записати файл ' + name + ': ' + ((e && e.code) || (e && e.message) || e))));
-          stream.on('error', reject);
-          stream.on('end', () => out.end());
-          out.on('finish', () => { count++; if (onProgress) onProgress(count, total); zf.readEntry(); });
-          stream.pipe(out);
+          let fd;
+          try { fd = fs.openSync(outPath, 'w'); }
+          catch (e) { return reject(new Error('Не вдалося записати файл ' + name + ': ' + ((e && e.code) || (e && e.message) || e))); }
+          let closed = false;
+          const closeFd = () => { if (!closed) { closed = true; try { fs.closeSync(fd); } catch (_) {} } };
+          stream.on('data', (chunk) => {
+            try { fs.writeSync(fd, chunk); }
+            catch (e) { closeFd(); reject(new Error('Не вдалося записати файл ' + name + ': ' + ((e && e.code) || (e && e.message) || e))); }
+          });
+          stream.on('error', (e) => { closeFd(); reject(e); });
+          stream.on('end', () => { closeFd(); finishEntry(); });
         });
       });
       zf.on('end', () => resolve(count));
@@ -239,6 +259,8 @@ function writeWinScript(tmpDir, deletedFiles = []) {
     'call :log "backup ok, applying"',
     'xcopy "%NEW%\\*" "%DST%\\" /E /I /Y /Q >nul 2>&1',
     'if errorlevel 1 goto restore',
+    'fc /b "%NEW%\\resources\\app.asar" "%DST%\\resources\\app.asar" >nul 2>&1',
+    'if errorlevel 1 (call :log "app.asar not replaced, restoring backup" & goto restore_after)',
     'call :log "apply done, starting new version"',
     'start "" "%EXE%"',
     'if errorlevel 1 goto restore_after',
@@ -283,10 +305,34 @@ function writeWinScript(tmpDir, deletedFiles = []) {
 }
 
 // Після виходу програми замінює файли в теці застосунку і перезапускає його.
+// Запуск apply-скрипта на Windows — БЕЗ видимого вікна консолі.
+// Раніше spawn('cmd.exe', ['/c', script], { windowsHide: true }) на Windows показував
+// чорне вікно cmd (у ньому було видно findstr /C:" <pid> " — рядок очікування PID
+// в apply-update.cmd). Тепер пишемо VBS-обгортку і запускаємо її через wscript:
+// вона стартує cmd з WindowStyle 0 (приховане вікно) — консоль не з'являється.
+function writeWinHiddenLauncher(tmpDir, script) {
+  // Запуск apply-update.cmd з ПРИХОВАНИМ вікном: wscript.exe (без консолі) -> VBS ->
+  // WScript.Shell.Run("cmd.exe /c ...", 0, False). windowStyle=0 ховає вікно cmd,
+  // тому чорне вікно з findstr/PID більше не з'являється.
+  const vbs = path.join(tmpDir, 'apply-update.vbs');
+  const body = [
+    'Set sh = CreateObject("WScript.Shell")',
+    'Set a = WScript.Arguments',
+    'q = Chr(34)',
+    's = q & q & a(0) & q & " " & a(1) & " " & q & a(2) & q & " " & q & a(3) & q & " " & q & a(4) & q & q',
+    'sh.Run "cmd.exe /c " & s, 0, False',
+    '',
+  ].join('\r\n');
+  fs.writeFileSync(vbs, body, 'utf8');
+  return vbs;
+}
+
 function launchApply({ tmpDir, newDir, appDir, exePath, deletedFiles = [], platform = process.platform, pid = process.pid, spawnFn = spawn }) {
   if (platform === 'win32') {
     const script = writeWinScript(tmpDir, deletedFiles);
-    return spawnFn('cmd.exe', ['/c', script, String(pid), newDir, appDir, exePath], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    const vbs = writeWinHiddenLauncher(tmpDir, script);
+    // wscript.exe запускає VBS без консолі; сама VBS стартує cmd з прихованим вікном.
+    return spawnFn('wscript.exe', ['//nologo', vbs, script, String(pid), newDir, appDir, exePath], { detached: true, stdio: 'ignore' }).unref();
   }
   const script = writeLinuxScript(tmpDir, deletedFiles);
   return spawnFn('/bin/sh', [script, String(pid), newDir, appDir, exePath], { detached: true, stdio: 'ignore' }).unref();
@@ -385,7 +431,7 @@ async function downloadUpdate(asset, tmpRoot, onProgress, signal = null, opts = 
     report(pct, { files: n, stage: 'extract' });
   });
   verifyExtracted(newDir, platform);
-  report(95, {});
+  report(97, { stage: 'done' });
   return { zipPath, newDir };
 }
 
@@ -422,10 +468,11 @@ async function downloadPatchUpdate(asset, opts, tmpRoot, onProgress, signal = nu
     );
     await patchCore.verifyPatchFiles(patchDir, meta);
     if (signal && signal.aborted) throw new Error('Завантаження оновлення скасовано');
-    report(88, { stage: 'extract' });
+    report(80, { stage: 'copy', files: 0 });
     fs.cpSync(appDir, mergedDir, { recursive: true, dereference: false });
+    report(88, { stage: 'apply', files: 0 });
     patchCore.applyPatchOverlay(patchDir, mergedDir, meta, (n, total) => {
-      report(88 + (total ? (n / total) * 7 : 0), { files: n, stage: 'extract' });
+      report(88 + (total ? (n / total) * 7 : 0), { files: n, stage: 'apply' });
     });
     verifyExtracted(mergedDir, platform);
     report(97, {});

@@ -693,8 +693,15 @@ function createWindow() {
 // поки не прийде перший update:state (або поки не спрацює загальний бюджет).
 let updateState = { phase: 'boot', version: BUILD_VERSION };
 let updateActive = null;
+let updateGuardLoop = null; // { fromVersion, toVersion } — якщо попередня спроба не змінила версію
 let quitReadyListener = null;
 let quitTimer = null;
+// Захист від «нескінченного оновлення»: якщо ми вже застосовували оновлення до цієї версії,
+// а після перезапуску BUILD_VERSION не змінився — не зациклюємось, показуємо помилку.
+const updateGuardFile = () => path.join(root(), 'update-guard.json');
+function readUpdateGuard() { try { return readJson(updateGuardFile()); } catch (_) { return null; } }
+function writeUpdateGuard(obj) { try { fs.writeFileSync(updateGuardFile(), JSON.stringify(obj)); } catch (_) {} }
+function clearUpdateGuard() { try { fs.rmSync(updateGuardFile(), { force: true }); } catch (_) {} }
 // Бюджет стартового аналізу — обмежує лише ЕТАП ПЕРЕВІРКИ (до відповіді GitHub
 // Releases: чи є оновлення). Якщо оновлення знайдено і пішло завантаження
 // (дельта-патч типово ~1.5 МБ, повний архів ~190 МБ), бюджет більше не ріже
@@ -705,6 +712,11 @@ const UPDATE_START_BUDGET_MS = 11000;
 function emitUpdate(patch) {
   updateState = { ...updateState, ...patch };
   send('update:state', updateState);
+}
+// Коротка людинозрозуміла подія для рядка логу на сплеші (остання подія, як у лог-стрічці).
+function updateLog(msg) {
+  if (!msg) return;
+  emitUpdate({ log: msg });
 }
 function cleanupUpdateDir(dir) { try { if (dir) fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {} }
 function updateErrorText(e) { return String(e && e.message || e).slice(0, 300); }
@@ -732,7 +744,7 @@ async function checkUpdateOnStart() {
   };
   ctx.budgetTimer = setTimeout(onBudgetExpired, UPDATE_START_BUDGET_MS);
   try {
-    emitUpdate({ phase: 'checking' });
+    emitUpdate({ phase: 'checking', log: 'Перевіряємо зв’язок із GitHub…' });
     logLine('update', 'старт перевірки: поточна ' + BUILD_VERSION + ', ' + process.platform + '-' + process.arch);
     let res = null;
     try {
@@ -748,29 +760,51 @@ async function checkUpdateOnStart() {
     if (ctx.aborted) return;
     if (!res.available) {
       logLine('update', 'оновлень немає (останній реліз ' + (res.latest || '—') + ')');
-      emitUpdate({ phase: 'idle', latest: res.latest });
+      emitUpdate({ phase: 'idle', latest: res.latest, log: 'Оновлень немає — запускаємо застосунок' });
+      return;
+    }
+    if (updateGuardLoop && String(updateGuardLoop.toVersion) === String(res.version)) {
+      const msg = 'Попередня спроба оновитись до ' + res.latest + ' не змінила версію (' + BUILD_VERSION + '). Щоб не зациклитись, оновлення зупинено. Перезапусти програму вручну або перевір logs/app.log.';
+      logLine('update', 'guard: ' + msg);
+      emitUpdate({ phase: 'error', latest: res.latest, error: msg, log: 'Оновлення зупинено: версія не змінилась' });
       return;
     }
     logLine('update', 'available ' + res.latest + ' (current ' + BUILD_VERSION + ')' + (res.patch ? ' [дельта-патч]' : ' [повний архів]'));
     // Перевірку завершено — бюджет старту більше не потрібен: завантаження
     // оновлення не обриваємо по таймеру (лише кнопкою «Відкласти»).
     if (ctx.budgetTimer) { clearTimeout(ctx.budgetTimer); ctx.budgetTimer = null; }
-    emitUpdate({ phase: 'downloading', latest: res.latest, percent: 0, stage: 'download' });
+    emitUpdate({ phase: 'downloading', latest: res.latest, percent: 0, stage: 'download', log: 'Знайдено оновлення ' + res.latest + (res.patch ? ' — завантажуємо змінені файли' : ' — завантажуємо повний архів') });
     const tmpRoot = path.join(ensureTempRoot(), 'update-' + res.version);
     ctx.tmpRoot = tmpRoot;
     cleanupUpdateDir(tmpRoot);
-    const onProgress = (p) => { if (!ctx.aborted) emitUpdate({ phase: 'downloading', latest: res.latest, stage: p.stage || 'download', percent: Math.min(99, p.percent || 0) }); };
+    const onProgress = (p) => {
+      if (ctx.aborted) return;
+      const stage = p.stage || 'download';
+      const pct = Math.min(99, p.percent || 0);
+      const log = stage === 'extract'
+        ? (p.files ? 'Розпаковуємо файли оновлення: ' + p.files + '…' : 'Розпаковуємо оновлення…')
+        : stage === 'copy'
+          ? 'Копіюємо поточні файли застосунку для оновлення…'
+          : stage === 'apply'
+            ? (p.files ? 'Накладаємо змінені файли: ' + p.files + '…' : 'Накладаємо змінені файли…')
+            : stage === 'done'
+              ? 'Оновлення готове до встановлення…'
+              : (p.total ? 'Завантаження оновлення… ' + Math.round(p.got * 100 / p.total) + '%' : 'Завантаження оновлення…');
+      emitUpdate({ phase: 'downloading', latest: res.latest, stage, percent: pct, log });
+    };
     const appDir = path.dirname(process.execPath);
     let result = null;
     if (res.patch) {
       try {
         result = await updater.downloadPatchUpdate(res.patch, { fromVersion: res.currentVersion, toVersion: res.version, platform: process.platform, arch: process.arch, appDir }, tmpRoot, onProgress, ctx.controller.signal);
         logLine('update', 'дельта-патч готовий: ' + res.currentVersion + ' -> ' + res.version);
+        updateLog('Змінені файли завантажено і перевірено — готуємо встановлення…');
       } catch (pe) {
         if (ctx.aborted) throw pe;
         logLine('update', 'дельта-патч не вдався, повне завантаження: ' + updateErrorText(pe));
         cleanupUpdateDir(tmpRoot);
         result = null;
+        updateLog('Дельта-патч не підійшов — завантажуємо повний архів…');
       }
     }
     if (!result) {
@@ -778,6 +812,7 @@ async function checkUpdateOnStart() {
       // одна повторна спроба з чистого tmpRoot, перш ніж показати помилку.
       for (let attempt = 1; ; attempt++) {
         try {
+          updateLog('Завантаження повного архіву оновлення…');
           result = await updater.downloadUpdate(res.asset, tmpRoot, onProgress, ctx.controller.signal, { platform: process.platform });
           break;
         } catch (de) {
@@ -791,12 +826,13 @@ async function checkUpdateOnStart() {
     }
     if (ctx.aborted) { cleanupUpdateDir(tmpRoot); return; }
     pendingUpdate = { tmpRoot, newDir: result.newDir, deletedFiles: result.deleted || [], appDir, exePath: process.execPath };
-    emitUpdate({ phase: 'installing', latest: res.latest, percent: 100 });
+    emitUpdate({ phase: 'installing', latest: res.latest, percent: 100, log: 'Файли готові — встановлюємо оновлення і перезапускаємо…' });
     await new Promise((resolve) => {
       ctx.delayResolve = resolve;
       ctx.delayTimer = setTimeout(resolve, 600);
     });
     if (ctx.aborted) { pendingUpdate = null; cleanupUpdateDir(tmpRoot); return; }
+    writeUpdateGuard({ fromVersion: String(BUILD_VERSION), toVersion: String(res.version), at: Date.now() });
     logLine('update', 'оновлення готове, перезапуск для застосування ' + res.latest);
     app.quit();
   } catch (e) {
@@ -808,9 +844,9 @@ async function checkUpdateOnStart() {
       const msg = updateErrorText(e);
       logLine('update', 'check/download failed: ' + msg);
       if (updateState.phase === 'checking') {
-        emitUpdate({ phase: 'idle', error: msg, checkFailed: true });
+        emitUpdate({ phase: 'idle', error: msg, checkFailed: true, log: 'Немає зв’язку — працюємо офлайн' });
       } else {
-        emitUpdate({ phase: 'error', error: msg });
+        emitUpdate({ phase: 'error', error: msg, log: 'Не вдалося завантажити оновлення' });
       }
     }
     if (pendingUpdate && pendingUpdate.tmpRoot === ctx.tmpRoot) { pendingUpdate = null; cleanupUpdateDir(ctx.tmpRoot); }
@@ -942,6 +978,19 @@ if (!gotLock) {
       for (const prev of prevLogs) {
         const txt = fs.readFileSync(prev, 'utf8');
         logLine('update', 'попередній apply: ' + txt.trim().split(/\r?\n/).slice(-3).join(' | ').slice(0, 400));
+      }
+    } catch (_) {}
+    // Перевірка «чи не зациклилось оновлення»: guard з минулої спроби.
+    try {
+      const g = readUpdateGuard();
+      if (g && g.toVersion) {
+        if (String(g.toVersion) === String(BUILD_VERSION)) {
+          logLine('update', 'оновлення застосовано успішно: ' + g.fromVersion + ' -> ' + g.toVersion + ', guard очищено');
+          clearUpdateGuard();
+        } else if (String(g.fromVersion) === String(BUILD_VERSION) && g.at && (Date.now() - Number(g.at) < 3600 * 1000)) {
+          logLine('update', 'УВАГА: попередня спроба оновитись ' + g.fromVersion + ' -> ' + g.toVersion + ' не змінила версію — повторювати не будемо, щоб не зациклитись');
+          updateGuardLoop = { fromVersion: String(g.fromVersion), toVersion: String(g.toVersion) };
+        }
       }
     } catch (_) {}
     // прибираємо покинуті тимчасові теки попередніх сесій (root/TEMP), але не чіпаємо

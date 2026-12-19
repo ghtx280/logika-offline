@@ -28,7 +28,13 @@
     // і до моменту появи UI вже готові.
     flow.loadCourses();
     let disposed = false;
-    const applyUpdate = (st: any) => { if (!disposed) app.update = st || { phase: 'idle' }; };
+    const applyUpdate = (st: any) => {
+      if (disposed) return;
+      if (!st) { app.update = { phase: 'idle' }; return; }
+      // Проміжні progress-події від main можуть не містити log — не затираємо
+      // попередню лог-лінію, поки не прийде нова.
+      app.update = { ...(app.update || {}), ...st, log: st.log || app.update?.log || '' };
+    };
     const offUpdate = window.api.onUpdateState(applyUpdate);
     window.api.getUpdateState().then((st) => { if (st && st.phase) applyUpdate(st); }).catch(() => { if (!disposed) app.update = { phase: 'idle' }; });
 
