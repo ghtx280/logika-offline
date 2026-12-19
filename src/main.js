@@ -993,21 +993,30 @@ function startApply() {
         const appDir = pendingUpdate.appDir;
         let runtimeExe = process.execPath;
         let runAsNode = true;
-        // За замовчуванням запускаємо apply через той самий exe (перевірено: працює).
-        // Окрема копія runtime вмикається лише з LOGIKA_APPLY_RUNTIME=1 (експериментально).
-        // Запускаємо apply з окремої копії Electron/Node у logika-offline-TEMP, щоб exe
-        // у папці програми не був відкритим і його можна було замінити (Windows EBUSY).
-        if (process.env.LOGIKA_APPLY_RUNTIME === '1') try {
+        // На Windows apply НЕ можна запускати з exe в папці програми: раннер = сам exe,
+        // він там відкритий і заміна блокується (EBUSY). Тому на win32 копія runtime в
+        // TEMP — за замовчуванням; на інших платформах — як раніше (process.execPath),
+        // копія лише з LOGIKA_APPLY_RUNTIME=1. Копіюється ПОВНИЙ runtime (exe + DLL +
+        // data-файли), бо окремии exe без DLL поруч не стартує (STATUS_DLL_NOT_FOUND).
+        const wantRuntime = process.env.LOGIKA_APPLY_RUNTIME === '1' || process.platform === 'win32';
+        if (wantRuntime) try {
           const rtDir = path.join(ensureTempRoot(), 'runtime');
-          const rtName = process.platform === 'win32' ? 'LogikaOffline-runtime.exe' : 'logika-offline-runtime';
-          const rtExe = path.join(rtDir, rtName);
           fs.mkdirSync(rtDir, { recursive: true });
-          if (!fs.existsSync(rtExe) || fs.statSync(rtExe).size !== fs.statSync(process.execPath).size) {
-            fs.rmSync(rtExe, { force: true });
-            fs.copyFileSync(process.execPath, rtExe);
-            if (process.platform !== 'win32') fs.chmodSync(rtExe, 0o755);
+          const srcDir = path.dirname(process.execPath);
+          const exeName = path.basename(process.execPath);
+          const rtExe = path.join(rtDir, exeName);
+          let rtOk = true;
+          for (const name of fs.readdirSync(srcDir)) {
+            const sp = path.join(srcDir, name);
+            let st; try { st = fs.statSync(sp); } catch (_) { continue; }
+            if (!st.isFile()) continue;
+            const dp = path.join(rtDir, name);
+            try {
+              if (!fs.existsSync(dp) || fs.statSync(dp).size !== st.size) fs.copyFileSync(sp, dp);
+              if (name === exeName && process.platform !== 'win32') fs.chmodSync(dp, 0o755);
+            } catch (copyErr) { if (name === exeName) rtOk = false; }
           }
-          runtimeExe = rtExe;
+          if (rtOk && fs.existsSync(rtExe)) runtimeExe = rtExe;
         } catch (rtErr) { logLine('update', 'runtime copy failed (fallback execPath): ' + String(rtErr && rtErr.message || rtErr).slice(0, 200)); }
         updater.launchApply({ tmpDir: pendingUpdate.tmpRoot, newDir: pendingUpdate.newDir, deletedFiles: pendingUpdate.deletedFiles || [], appDir, exePath: pendingUpdate.exePath, guardFile: updateGuardFile(), fromVersion: String(BUILD_VERSION), toVersion: String(pendingUpdate.toVersion || ''), runtimeExe, runAsNode });
   }

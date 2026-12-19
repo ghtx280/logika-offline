@@ -281,12 +281,23 @@ async function verifyPatchFiles(patchDir, meta) {
   return true;
 }
 
+// Видалення з повтором: на Windows файл іноді зайнятий антивірусом/індексом
+// (EBUSY) — короткі спроби зазвичай це вирішують.
+function rmRetry(p, attempts = 5) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try { fs.rmSync(p, { force: true, recursive: true }); return; }
+    catch (e) { lastErr = e; const until = Date.now() + 300; while (Date.now() < until) { } }
+  }
+  throw lastErr;
+}
+
 // Накласти перевірений патч на mergedDir (копію поточного застосунку):
 // видалити deleted, скопіювати upserted із patchDir.
 function applyPatchOverlay(patchDir, mergedDir, meta, onProgress) {
   validatePatchMeta(meta);
   for (const rel of meta.deleted || []) {
-    fs.rmSync(toOSPath(mergedDir, rel), { force: true, recursive: true });
+    rmRetry(toOSPath(mergedDir, rel));
   }
   const rels = Object.keys(meta.files || {}).sort();
   rels.forEach((rel, i) => {
@@ -317,7 +328,7 @@ function applyPatchOverlay(patchDir, mergedDir, meta, onProgress) {
         try { fs.closeSync(outFd); } catch (_) {}
         if (oldFd != null) { try { fs.closeSync(oldFd); } catch (_) {} }
       }
-      fs.rmSync(dst, { force: true, recursive: true });
+      rmRetry(dst);
       fs.renameSync(tmpDst, dst);
       if (metaEntry.mode != null) { try { fs.chmodSync(dst, metaEntry.mode); } catch (_) {} }
       const actualHash = sha256Buffer(fs.readFileSync(dst));
@@ -327,7 +338,7 @@ function applyPatchOverlay(patchDir, mergedDir, meta, onProgress) {
     }
     const src = toOSPath(patchDir, rel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.rmSync(dst, { force: true, recursive: true });
+    rmRetry(dst);
     fs.copyFileSync(src, dst);
     const mode = meta.files[rel] && meta.files[rel].mode;
     if (mode != null) { try { fs.chmodSync(dst, mode); } catch (_) {} }

@@ -127,7 +127,7 @@ test('apply: Node-раннер з native fs, шляхи без shell-екран�
   const fakeSpawn = () => ({ unref() {} });
   updater.launchApply({ tmpDir: dir, newDir: path.join(dir, 'new'), appDir, exePath: path.join(appDir, 'Logika Offline.exe'), deletedFiles: ['resources/old.js', '../evil'], platform: 'win32', pid: 1234, spawnFn: fakeSpawn });
   const script = fs.readFileSync(path.join(dir, 'apply-update.js'), 'utf8');
-  assert.ok(script.includes('fs.cpSync'), script);
+  assert.ok(script.includes('copyTreeRobust') && script.includes('fs.copyFileSync'), script);
   assert.ok(!/robocopy|cmd\.exe|xcopy|wscript/i.test(script), script);
   const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'apply-update.json'), 'utf8'));
   assert.equal(cfg.appDir, appDir);

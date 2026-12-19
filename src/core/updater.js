@@ -188,6 +188,37 @@ async function downloadFile(url, dest, onProgress, timeoutMs = 120000, signal = 
   }
 }
 
+// Стійке рекурсивне копіювання замість fs.cpSync: cpSync стабільно падає з
+// ENOTDIR на дереві resources деяких встановлень (Windows), тож копіюємо самі
+// (readdir+copyFile) із повтором на зайнятих файлах (EBUSY/антивірус).
+function sleepMs(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+async function copyFileRetryAsync(src, dst, mode, attempts = 5) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      fs.copyFileSync(src, dst);
+      if (mode != null) { try { fs.chmodSync(dst, mode & 0o7777); } catch (_) {} }
+      return;
+    } catch (e) { lastErr = e; if (i < attempts - 1) await sleepMs(400); }
+  }
+  throw lastErr;
+}
+async function copyTreeRobustAsync(src, dst) {
+  let top;
+  try { top = fs.lstatSync(src); } catch (_) { return; }
+  if (top.isFile()) { await copyFileRetryAsync(src, dst, top.mode); return; }
+  if (!top.isDirectory()) return;
+  fs.mkdirSync(dst, { recursive: true });
+  for (const name of fs.readdirSync(src)) {
+    const s = path.join(src, name);
+    const d = path.join(dst, name);
+    let st;
+    try { st = fs.lstatSync(s); } catch (_) { continue; }
+    if (st.isDirectory()) await copyTreeRobustAsync(s, d);
+    else if (st.isFile()) await copyFileRetryAsync(s, d, st.mode);
+  }
+}
+
 // Розпакування zip. Прискорення:
 //  - кеш створених директорій (тисячі дрібних файлів не роблять mkdirSync кожен),
 //  - запис через fs.writeSync у вже відкритий fd (без createWriteStream/pipe на кожен файл),
@@ -262,7 +293,20 @@ function applyRunnerSource() {
     "function alive(pid) { try { process.kill(pid, 0); return true; } catch (_) { return false; } }",
     "async function waitPid(pid) { let n = 0; while (alive(pid)) { if (++n > 300) { log('pid still alive after 30s, continuing'); break; } await sleep(200); } }",
     "function rm(p) { try { fs.rmSync(p, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }); } catch (_) {} }",
-    "function copyTree(src, dst) { fs.cpSync(src, dst, { recursive: true, force: true, dereference: false, verbatimSymlinks: true }); }",
+    "function sleepSync(ms) { const until = Date.now() + ms; while (Date.now() < until) { } }",
+    "function copyFileRetry(src, dst, mode) { let lastErr = null; for (let i = 0; i < 5; i++) { try { fs.copyFileSync(src, dst); if (mode != null) { try { fs.chmodSync(dst, mode & 0o7777); } catch (_) {} } return; } catch (e) { lastErr = e; if (i < 4) sleepSync(400); } } throw lastErr; }",
+    "function copyTreeRobust(src, dst) {",
+    "  let st; try { st = fs.lstatSync(src); } catch (_) { return; }",
+    "  if (st.isFile()) { copyFileRetry(src, dst, st.mode); return; }",
+    "  if (!st.isDirectory()) return;",
+    "  fs.mkdirSync(dst, { recursive: true });",
+    "  for (const name of fs.readdirSync(src)) {",
+    "    const s = path.join(src, name), d = path.join(dst, name);",
+    "    let st2; try { st2 = fs.lstatSync(s); } catch (_) { continue; }",
+    "    if (st2.isDirectory()) copyTreeRobust(s, d);",
+    "    else if (st2.isFile()) copyFileRetry(s, d, st2.mode);",
+    "  }",
+    "}",
     "function sameFile(a, b) { try { const sa = fs.statSync(a), sb = fs.statSync(b); if (!sa.isFile() || !sb.isFile() || sa.size !== sb.size) return false; const ha = crypto.createHash('sha256'); const hb = crypto.createHash('sha256'); const fa = fs.openSync(a, 'r'), fb = fs.openSync(b, 'r'); try { const buf = Buffer.alloc(1024 * 1024); for (;;) { const na = fs.readSync(fa, buf, 0, buf.length, null); if (na > 0) ha.update(buf.subarray(0, na)); const nb = fs.readSync(fb, buf, 0, buf.length, null); if (nb > 0) hb.update(buf.subarray(0, nb)); if (na === 0 && nb === 0) break; } } finally { try { fs.closeSync(fa); } catch (_) {} try { fs.closeSync(fb); } catch (_) {} } return ha.digest('hex') === hb.digest('hex'); } catch (_) { return false; } }",
     "function spawnApp(exe) { if (cfg.fakeLaunch) { log('fake launch ' + exe); return { pid: process.pid, exitCode: null }; } const c = spawn(exe, [], { cwd: cfg.appDir, detached: true, stdio: 'ignore' }); c.on('error', (e) => log('start error: ' + (e && e.message || e))); c.unref(); return c; }",
     "function startApp() { try { return spawnApp(cfg.exePath); } catch (e) { log('start failed: ' + e.message); return null; } }",
@@ -273,7 +317,7 @@ function applyRunnerSource() {
     "  const names = fs.readdirSync(src);",
     "  const want = new Set(names);",
     "  for (const name of fs.readdirSync(dst)) { if (!want.has(name)) rm(path.join(dst, name)); }",
-    "  for (const name of names) { copyTree(path.join(src, name), path.join(dst, name)); }",
+    "  for (const name of names) { copyTreeRobust(path.join(src, name), path.join(dst, name)); }",
     "}",
     "async function rollback(reason) {",
     "  log('rollback: ' + reason);",
@@ -286,7 +330,7 @@ function applyRunnerSource() {
     "  log('pid gone, wait 2s');",
     "  await sleep(2000);",
     "  if (cfg.backupDir) rm(cfg.backupDir);",
-    "  try { copyTree(cfg.appDir, cfg.backupDir); } catch (e) { log('backup failed, abort apply: ' + (e && e.message || e) + ' | src=' + cfg.appDir + ' | dst=' + cfg.backupDir); rm(cfg.backupDir); startAppDelayed(); unlock(); process.exit(0); }",
+    "  try { copyTreeRobust(cfg.appDir, cfg.backupDir); } catch (e) { log('backup failed, abort apply: ' + (e && e.message || e) + ' | src=' + cfg.appDir + ' | dst=' + cfg.backupDir); rm(cfg.backupDir); startAppDelayed(); unlock(); process.exit(0); }",
     "  log('backup ok, applying');",
     "  try {",
     "    for (const rel of cfg.deletedFiles || []) rm(path.join(cfg.appDir, rel));",
@@ -481,7 +525,7 @@ async function downloadPatchUpdate(asset, opts, tmpRoot, onProgress, signal = nu
     await patchCore.verifyPatchFiles(patchDir, meta);
     if (signal && signal.aborted) throw new Error('Завантаження оновлення скасовано');
     report(80, { stage: 'copy', files: 0 });
-    fs.cpSync(appDir, mergedDir, { recursive: true, dereference: false });
+    await copyTreeRobustAsync(appDir, mergedDir);
     report(88, { stage: 'apply', files: 0 });
     patchCore.applyPatchOverlay(patchDir, mergedDir, meta, (n, total) => {
       report(88 + (total ? (n / total) * 7 : 0), { files: n, stage: 'apply' });
