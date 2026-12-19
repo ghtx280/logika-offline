@@ -306,7 +306,7 @@ function launchApply({ tmpDir, newDir, appDir, exePath, deletedFiles = [], platf
     newDir,
     appDir,
     exePath,
-    backupDir: path.join(path.dirname(appDir), '.update-backup-' + path.basename(tmpDir)),
+    backupDir: path.join(tmpDir, '.update-backup'),
     deletedFiles: safeDeleted(deletedFiles),
     log: path.join(tmpDir, 'update-apply.log'),
     script,
