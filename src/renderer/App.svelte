@@ -201,7 +201,7 @@
   </div>
 
   <footer class="flex shrink-0 items-center justify-center gap-2 px-4 pb-1.5 pt-0.5 text-[10px] leading-none text-[#9a8bb8]">
-    <span>Logika Offline, версія {app.update.version || '…'}</span>
+    <span>Logika Offline · збірка {app.update.version || '…'}</span>
     {#if updateStatus}<span class="{app.update.phase === 'error' ? 'font-semibold text-[#b3261e]' : ''}">• {updateStatus}</span>{/if}
   </footer>
 
